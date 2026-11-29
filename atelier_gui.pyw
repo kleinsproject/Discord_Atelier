@@ -17,14 +17,16 @@ from atelier.core import ids, server_channels
 from atelier.key_status import key_notice
 from atelier.shared_files import SharedFiles
 from atelier.version import installed_version, running_version
+from tray import start_tray
+from atelier.windows_instance import tray_visible
 
 ROOT = Path(__file__).resolve().parent
 FIELDS = {
     "DISCORD_TOKEN": "Discord Bot トークン", "OPENAI_API_KEY": "OpenAI API キー",
     "DISCORD_USER_IDS": "利用者 ID（空欄で全員）", "BOT_NAME": "呼び名（任意）",
     "OPENAI_MODEL": "回答モデル", "DAILY_CALL_LIMIT": "1日の回答上限",
-    "AMBIENT_DAILY_LIMIT": "1日の返信判定上限", "BATTERY_MONTHLY_USD": "月間予算（ドル）",
-    "BATTERY_RENEWAL_DAY": "予算の更新日",
+    "AMBIENT_DAILY_LIMIT": "1日の返信判定上限", "BATTERY_MONTHLY_USD": "Discordの⚡表示用の目安額（ドル）",
+    "BATTERY_RENEWAL_DAY": "⚡表示をリセットする日（毎月）",
 }
 
 
@@ -53,7 +55,7 @@ def validate(values, personality, rules):
             raise ValueError(f"{FIELDS[key]}は {low}〜{high} の整数で指定してください。")
     budget = float(values["BATTERY_MONTHLY_USD"])
     if not math.isfinite(budget) or budget <= 0:
-        raise ValueError("月間予算は正の金額で指定してください。")
+        raise ValueError("⚡表示用の目安額には0より大きい金額を指定してください。")
     if len(personality.encode()) > 12000:
         raise ValueError("人格設定は12,000バイト以内で入力してください。")
     SharedFiles(ROOT, rules=rules)
@@ -132,9 +134,13 @@ class Settings:
         self.startup = tk.BooleanVar()
         ttk.Checkbutton(foot, text="ログオン時に起動", variable=self.startup,
                         command=lambda: self.action("Enable" if self.startup.get() else "Disable")).pack(side="left")
-        for label, callback in (("保存", self.save), ("保存して起動・再起動", self.apply),
-                                ("停止", lambda: self.action("Stop")), ("状態確認", self.refresh)):
+        for label, callback in (("保存", self.save), ("保存して起動・再起動", self.apply)):
             ttk.Button(foot, text=label, command=callback).pack(side="left", padx=2)
+        self.stop_button = ttk.Button(foot, text="停止", command=lambda: self.action("Stop"), state="disabled")
+        self.stop_button.pack(side="left", padx=2)
+        ttk.Button(foot, text="状態確認", command=self.refresh).pack(side="left", padx=2)
+        self.show_tray = ttk.Button(foot, text="トレイに表示", command=start_tray)
+        self.show_tray.pack(side="left", padx=2)
         self.refresh_timer = window.after(100, self.refresh)
 
     def refresh_files(self):
@@ -258,6 +264,8 @@ class Settings:
             if running == "停止中" and monotonic() < self.restart_until:
                 running = "起動待ち"
             self.version.config(text=f"アプリ {installed}　／　稼働版 {running}")
+            self.stop_button.configure(state="disabled" if running in ("停止中", "起動待ち") else "normal")
+            self.show_tray.configure(state="disabled" if tray_visible() else "normal")
             status = {"停止中": "Botプロセスは停止中", "起動待ち": "Botを起動しています…",
                       "不明": "稼働版を確認できません"}
             label = status.get(running, "Botプロセスは起動中")
@@ -276,9 +284,12 @@ class Settings:
 
 
 if __name__ == "__main__":
-    from tray import start_tray
     from atelier.windows_icon import init_process, setup_window
+    from atelier.windows_instance import claim_settings, mark_settings
     start_tray()
+    settings_instance = claim_settings()
+    if settings_instance is None:
+        raise SystemExit
     init_process()
     app = tk.Tk()
     app.withdraw()
@@ -286,6 +297,7 @@ if __name__ == "__main__":
         Settings(app)
         setup_window(app)
         app.deiconify()
+        mark_settings(int(app.wm_frame(), 16))
         app.mainloop()
     except (OSError, ValueError) as exc:
         messagebox.showerror("起動できません", str(exc))
