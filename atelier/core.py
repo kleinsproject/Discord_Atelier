@@ -18,6 +18,21 @@ def permitted(guild, channel, user, guild_id, channels, users):
     return guild == guild_id and channel in channels and (users is None or user in users)
 
 
+def server_channels(value):
+    routes = {}
+    for row in value.replace(";", "\n").splitlines():
+        if not row.strip():
+            continue
+        guild, sep, channels = row.partition("=")
+        if not sep or not guild.strip().isascii() or not guild.strip().isdecimal() or int(guild) <= 0:
+            raise ValueError("各行に サーバーID=チャンネルID,チャンネルID と入力してください。")
+        guild = int(guild)
+        if guild in routes:
+            raise ValueError("同じサーバーのチャンネルは1行にまとめてください。")
+        routes[guild] = ids(channels)
+    return routes
+
+
 def load_note(path: Path):
     # Only this fixed, owner-maintained export is read; no caller-supplied paths.
     if path.is_symlink() or not path.is_file():

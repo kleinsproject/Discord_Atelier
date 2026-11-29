@@ -47,7 +47,7 @@ class Directory:
 
 
 class SharedFiles:
-    def __init__(self, workspace, guild_id=None, *, rules=None):
+    def __init__(self, workspace, guild_id=None, *, rules=None, allow_unbound=True):
         config = workspace / "file_access.json"
         if rules is None and config.exists():
             rules = json.loads(config.read_text(encoding="utf-8-sig"))
@@ -76,7 +76,8 @@ class SharedFiles:
                 raise ValueError("資料フォルダーの存在と重複を確認してください。")
             self.check_chain(path)
             used.add(path)
-            enabled = "guild_id" not in rule or str(rule["guild_id"]) == str(guild_id) and guild_id is not None
+            enabled = (allow_unbound if "guild_id" not in rule else
+                       guild_id is not None and str(rule["guild_id"]) == str(guild_id))
             self.roots[alias] = Directory(path, enabled and rule["read"], enabled and rule["edit"],
                                           description, tuple(keywords), enabled and sandbox)
 

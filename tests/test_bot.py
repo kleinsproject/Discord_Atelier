@@ -1,4 +1,5 @@
 import json
+import asyncio
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -51,11 +52,11 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                       author=NS(id=3, bot=False, display_name="A", send=AsyncMock()), webhook_id=None,
                       id=100, created_at=datetime.now(timezone.utc), mentions=[me], role_mentions=[], content="<@55> 質問", reference=None, reply=AsyncMock(),
                       add_reaction=AsyncMock(), mention_everyone=False)
-        self.bot = NS(ambient_limit=80, user=me, guild_id=1, channels={2}, allowed_users={3}, alias="", quota=Quota(cooldown=0),
+        self.bot = NS(ambient_limit=80, user=me, routes={1: {2}}, dm_enabled=True, allowed_users={3}, alias="", quota=Quota(cooldown=0),
                       intents=NS(members=False), sessions=Sessions(self.path / "state.db"), application=NS(flags=NS(gateway_message_content=True)),
                       note=self.path / "note", ai=NS(responses=NS(create=AsyncMock())), model="mock")
         self.bot.note.write_text("共有メモ", encoding="utf8")
-        self.bot.files = SharedFiles(self.path)
+        self.bot.files_by_guild = {1: SharedFiles(self.path)}
         self.bot.application.team = None
         self.bot.application.owner = NS(id=3)
         self.cog = ChatCog(self.bot)
@@ -67,6 +68,45 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             async with entry.PixolBot(True) as client:
                 await client.setup_hook()
                 self.assertIsInstance(client.get_cog("ChatCog"), ChatCog)
+
+    async def test_concurrent_dm_contexts(self):
+        self.bot.allowed_users = None
+        self.bot.sessions.append(2, [], "サーバー専用", "内部情報")
+        self.bot.sessions.append("dm:81:3", [], "Aの前のDM", "了解")
+        self.bot.ai.responses.create.return_value = NS(output_text="返信")
+        def dm(user, channel_id):
+            channel = MagicMock(spec=discord.DMChannel)
+            channel.id = channel_id
+            return NS(guild=None, webhook_id=None, author=NS(id=user, bot=False), channel=channel,
+                      id=channel_id, content=f"質問{user}", reply=AsyncMock(), add_reaction=AsyncMock())
+        a, b = dm(3, 81), dm(9, 82)
+        await asyncio.gather(self.cog.on_message(a), self.cog.on_message(b))
+        calls = {call.kwargs["input"][-1]["content"]: call.kwargs for call in self.bot.ai.responses.create.await_args_list}
+        self.assertEqual(len(calls["質問3"]["input"]), 3)
+        self.assertEqual(calls["質問9"]["input"], [dict(role="user", content="質問9")])
+        for kwargs in calls.values():
+            self.assertNotIn("tools", kwargs)
+            self.assertNotIn("内部情報", str(kwargs))
+        for msg in (a, b):
+            msg.reply.assert_awaited_once_with("返信", mention_author=False)
+        self.bot.dm_enabled = False
+        await self.cog.on_message(a)
+        self.assertEqual(self.bot.ai.responses.create.await_count, 2)
+
+    async def test_server_route_and_files_are_paired(self):
+        self.bot.routes[8] = {90}
+        self.bot.files_by_guild[8] = SharedFiles(self.path, 8, allow_unbound=False)
+        self.msg.guild.id = 8
+        await self.cog.on_message(self.msg)
+        self.bot.ai.responses.create.assert_not_awaited()
+        self.msg.channel = channel(90)
+        self.bot.sessions.append(2, [], "元のサーバー", "内部情報")
+        self.bot.ai.responses.create.return_value = NS(output=[], output_text="別のサーバーです")
+        await self.cog.on_message(self.msg)
+        kwargs = self.bot.ai.responses.create.await_args.kwargs
+        self.assertNotIn("内部情報", str(kwargs))
+        self.assertIn("登録場所:\n[]", kwargs["instructions"])
+        self.assertEqual(self.bot.sessions.read(90)[-1]["content"], "別のサーバーです")
 
     async def test_model_selected_channel_replies_here(self):
         self.msg.guild.text_channels = [self.source, self.other]
@@ -109,12 +149,12 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
     async def test_shared_document_owner_and_reader(self):
         self.msg.content = "<@55> 共有資料「共有/予定.md」を「土曜日」で作成して"
         await self.cog.on_message(self.msg)
-        self.assertEqual(self.bot.files.read("共有/予定.md"), "土曜日")
+        self.assertEqual(self.bot.files_by_guild[1].read("共有/予定.md"), "土曜日")
         self.bot.allowed_users.add(9)
         self.msg.author.id = 9
         self.msg.content = "<@55> 共有資料「共有/予定.md」の「土」を「日」に変更して"
         await self.cog.on_message(self.msg)
-        self.assertEqual(self.bot.files.read("共有/予定.md"), "土曜日")
+        self.assertEqual(self.bot.files_by_guild[1].read("共有/予定.md"), "土曜日")
         self.bot.ai.responses.create.assert_not_awaited()
         self.msg.content = "<@55> 共有資料の予定を教えて"
         call = NS(type="function_call", name="read_document", arguments='{"name":"共有/予定.md"}', call_id="x")
@@ -154,11 +194,11 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             "mods": dict(path="shared_files/製品", read=True, edit=True, keywords=["スレスパ2"],
                          description="modの進捗資料"),
         }), encoding="utf8")
-        self.bot.files = SharedFiles(self.path)
-        self.assertEqual(self.bot.files.browse("mods")["documents"], ["mods/進捗.md"])
-        self.assertIn("スレスパ2", self.bot.files.catalog()[1]["keywords"])
+        self.bot.files_by_guild = {1: SharedFiles(self.path)}
+        self.assertEqual(self.bot.files_by_guild[1].browse("mods")["documents"], ["mods/進捗.md"])
+        self.assertIn("スレスパ2", self.bot.files_by_guild[1].catalog()[1]["keywords"])
         with self.assertRaises(ValueError):
-            self.bot.files.sandbox_note("作業場/製品/進捗.md", "完了", "開発中")
+            self.bot.files_by_guild[1].sandbox_note("作業場/製品/進捗.md", "完了", "開発中")
         self.bot.is_ready = lambda: True
         self.cog.last_activity -= 1000
         self.bot.ai.responses.create.return_value = NS(output_text="小さな冒険の種", status="completed")
@@ -177,7 +217,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         (self.path / "file_access.json").write_text(json.dumps({
             "アトリエ": dict(path="shared_files", read=True, edit=True, sandbox=True)
         }), encoding="utf8")
-        self.bot.files = SharedFiles(self.path)
+        self.bot.files_by_guild = {1: SharedFiles(self.path)}
         name = "アトリエ/glossary/people.md"
         call = NS(type="function_call", name="save_sandbox_note", call_id="1",
                   arguments=json.dumps(dict(name=name, text="リノ：架空の案内人", append=True)))
@@ -185,9 +225,9 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         await generate(self.bot, [], "リノという案内人がいるよ", History(self.source, self.msg, True))
         inputs = self.bot.ai.responses.create.await_args.kwargs["input"]
         self.assertIn("glossary/", inputs[0]["content"])
-        self.bot.files.sandbox_note(name, "リノ：架空の案内人", append=True)
-        self.bot.files.sandbox_note(name, "ミナ：架空の整備士", append=True)
-        self.assertEqual(self.bot.files.read(name).splitlines(), ["リノ：架空の案内人", "ミナ：架空の整備士"])
+        self.bot.files_by_guild[1].sandbox_note(name, "リノ：架空の案内人", append=True)
+        self.bot.files_by_guild[1].sandbox_note(name, "ミナ：架空の整備士", append=True)
+        self.assertEqual(self.bot.files_by_guild[1].read(name).splitlines(), ["リノ：架空の案内人", "ミナ：架空の整備士"])
 
     def test_server_notes_scoped_to_guild(self):
         root = self.path / "shared_files"
@@ -215,7 +255,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         (self.path / "file_access.json").write_text(json.dumps({
             "Atelier": dict(path="shared_files", read=True, edit=True, sandbox=True)
         }), encoding="utf8")
-        self.bot.files = SharedFiles(self.path)
+        self.bot.files_by_guild = {1: SharedFiles(self.path)}
         self.msg.mentions = []
         self.msg.content = "私はドット絵担当だよ"
         self.bot.ai.responses.create.return_value = decision_response("SKIP", "A：ドット絵担当")
@@ -319,27 +359,27 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         folder = self.path / "shared_files" / "Mod" / ".claude"
         folder.mkdir(parents=True)
         (folder / "loadmap.md").write_text("abc\n" * 5000 + "### 自虐\n案1", encoding="utf8")
-        result = self.bot.files.excerpt("共有/Mod/.claude/loadmap.md", "自虐")
+        result = self.bot.files_by_guild[1].excerpt("共有/Mod/.claude/loadmap.md", "自虐")
         self.assertEqual(result["line"], 5001)
         self.assertIn("案1", result["text"])
         (folder / "別案.md").write_text("脚注：試作\n" * 15 + "### 試作\n案1\n懸念あり\n### 次案\n別の効果", encoding="utf8")
-        hit = self.bot.files.search_tree("共有/Mod", query="試作")["matches"][0]
+        hit = self.bot.files_by_guild[1].search_tree("共有/Mod", query="試作")["matches"][0]
         self.assertEqual(hit["excerpt"], "### 試作\n案1\n懸念あり")
         self.assertEqual(hit["through_line"], 18)
         for name in ("../.claude/loadmap.md", "Mod/.claude/secret.env", "Mod/.git/loadmap.md"):
             with self.assertRaises(ValueError):
-                self.bot.files.excerpt("共有/" + name, "自虐")
+                self.bot.files_by_guild[1].excerpt("共有/" + name, "自虐")
 
     def test_find_and_tail_arbitrary_nested_document(self):
         folder = self.path / "shared_files" / "別mod" / ".設計" / "カード [v2]"
         folder.mkdir(parents=True)
         (folder / "挙動.log").write_text("開始\n案B\n完了", encoding="utf8")
-        matches = self.bot.files.search_tree("共有/別mod", "*.log", "案B")["matches"]
+        matches = self.bot.files_by_guild[1].search_tree("共有/別mod", "*.log", "案B")["matches"]
         hit, = matches
         self.assertEqual(hit["line"], 2)
-        self.assertEqual(self.bot.files.search_tree("共有/別mod", "挙動.*")["matches"], [{"name": hit["name"]}])
-        self.assertEqual(self.bot.files.read_lines(hit["name"], hit["line"], 1)["text"], "案B")
-        self.assertEqual(self.bot.files.read_lines(hit["name"], -2)["text"], "案B\n完了")
+        self.assertEqual(self.bot.files_by_guild[1].search_tree("共有/別mod", "挙動.*")["matches"], [{"name": hit["name"]}])
+        self.assertEqual(self.bot.files_by_guild[1].read_lines(hit["name"], hit["line"], 1)["text"], "案B")
+        self.assertEqual(self.bot.files_by_guild[1].read_lines(hit["name"], -2)["text"], "案B\n完了")
 
     async def test_private_source_is_blocked_before_read(self):
         self.other.overwrites = {discord.Object(id=1): discord.PermissionOverwrite(view_channel=False)}

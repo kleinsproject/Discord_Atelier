@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 from cogs.chat import ChatCog
-from atelier.core import Quota, ids, load_note
+from atelier.core import Quota, ids, load_note, server_channels
 from atelier.sessions import Sessions, battery_cycle
 from atelier.shared_files import SharedFiles
 from atelier.version import record_running_version
@@ -25,12 +25,16 @@ HERE = Path(__file__).resolve().parent
 class PixolBot(commands.Bot):
     def __init__(self, content, members=False):
         super().__init__(command_prefix=(), help_command=None,
-                         intents=discord.Intents(guilds=True, guild_messages=True, message_content=content,
+                         intents=discord.Intents(guilds=True, guild_messages=True, dm_messages=True, message_content=content,
                                                 members=members),
                          allowed_mentions=discord.AllowedMentions.none())
         self.ai = AsyncOpenAI(timeout=45, max_retries=0)
-        (self.guild_id,) = ids(os.environ["DISCORD_GUILD_ID"])
-        self.channels = ids(os.environ["DISCORD_CHANNEL_IDS"])
+        legacy = os.getenv("DISCORD_GUILD_ID", "").strip()
+        routes = os.getenv("DISCORD_SERVER_CHANNELS")
+        if routes is None:
+            routes = f"{legacy}={os.getenv('DISCORD_CHANNEL_IDS', '')}" if legacy else ""
+        self.routes = server_channels(routes)
+        self.dm_enabled = os.getenv("DISCORD_DM_ENABLED", "1") == "1"
         users = os.getenv("DISCORD_USER_IDS", "").strip()
         self.allowed_users = ids(users) if users else None
         self.alias = os.getenv("BOT_NAME", "").strip()
@@ -45,7 +49,7 @@ class PixolBot(commands.Bot):
         self.note = HERE / "share.md"
         load_note(self.note)
         self.sessions = Sessions(HERE / "data" / "sessions.sqlite3")
-        self.files = SharedFiles(HERE, self.guild_id)
+        self.files_by_guild = {gid: SharedFiles(HERE, gid, allow_unbound=str(gid) == legacy) for gid in self.routes}
         self.budget = float(os.getenv("BATTERY_MONTHLY_USD", "99"))
         self.renewal = int(os.getenv("BATTERY_RENEWAL_DAY", "1"))
         if not math.isfinite(self.budget) or self.budget <= 0 or not 1 <= self.renewal <= 31:

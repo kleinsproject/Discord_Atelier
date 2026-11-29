@@ -12,14 +12,13 @@ from tkinter import filedialog, messagebox, ttk
 
 from dotenv import dotenv_values, set_key
 
-from atelier.core import ids
+from atelier.core import ids, server_channels
 from atelier.shared_files import SharedFiles
 from atelier.version import installed_version, running_version
 
 ROOT = Path(__file__).resolve().parent
 FIELDS = {
     "DISCORD_TOKEN": "Discord Bot トークン", "OPENAI_API_KEY": "OpenAI API キー",
-    "DISCORD_GUILD_ID": "サーバー ID", "DISCORD_CHANNEL_IDS": "チャンネル ID（複数はカンマ区切り）",
     "DISCORD_USER_IDS": "利用者 ID（空欄で全員）", "BOT_NAME": "呼び名（任意）",
     "OPENAI_MODEL": "回答モデル", "DAILY_CALL_LIMIT": "1日の回答上限",
     "AMBIENT_DAILY_LIMIT": "1日の返信判定上限", "BATTERY_MONTHLY_USD": "月間予算（ドル）",
@@ -41,9 +40,9 @@ def validate(values, personality, rules):
     for key in ("DISCORD_TOKEN", "OPENAI_API_KEY", "OPENAI_MODEL"):
         if not values[key]:
             raise ValueError(FIELDS[key] + "を入力してください。")
-    if len(ids(values["DISCORD_GUILD_ID"])) != 1:
-        raise ValueError("サーバー ID は1つ指定してください。")
-    ids(values["DISCORD_CHANNEL_IDS"])
+    routes = server_channels(values["DISCORD_SERVER_CHANNELS"])
+    if not routes and values["DISCORD_DM_ENABLED"] != "1":
+        raise ValueError("サーバーを登録するか、個人チャットを有効にしてください。")
     if values["DISCORD_USER_IDS"]:
         ids(values["DISCORD_USER_IDS"])
     for key, low, high in (("DAILY_CALL_LIMIT", 1, 1000), ("AMBIENT_DAILY_LIMIT", 0, 1000),
@@ -55,7 +54,7 @@ def validate(values, personality, rules):
         raise ValueError("月間予算は正の金額で指定してください。")
     if len(personality.encode()) > 12000:
         raise ValueError("人格設定は12,000バイト以内で入力してください。")
-    SharedFiles(ROOT, int(values["DISCORD_GUILD_ID"]), rules=rules)
+    SharedFiles(ROOT, rules=rules)
 
 
 class Settings:
@@ -78,7 +77,8 @@ class Settings:
         for page, title in ((env, "接続・利用設定"), (persona, "人格"), (files, "共有フォルダー")):
             tabs.add(page, text=title)
         values = dotenv_values(ROOT / ".env.example", interpolate=False)
-        values.update(dotenv_values(ROOT / ".env", interpolate=False))
+        saved = dotenv_values(ROOT / ".env", interpolate=False)
+        values.update(saved)
         self.fields = {}
         env.columnconfigure(1, weight=1)
         for row, (key, label) in enumerate(FIELDS.items()):
@@ -87,6 +87,16 @@ class Settings:
             self.fields[key] = var
             ttk.Entry(env, textvariable=var, show="*" if key in {"DISCORD_TOKEN", "OPENAI_API_KEY"} else "").grid(
                 row=row, column=1, sticky="ew")
+        servers = ttk.Frame(tabs, padding=12)
+        tabs.insert(1, servers, text="サーバー・DM")
+        ttk.Label(servers, text="1行につき サーバーID=チャンネルID,チャンネルID").pack(anchor="w")
+        self.servers = tk.Text(servers, height=8, width=55, wrap="none")
+        self.servers.pack(fill="x", pady=6)
+        legacy = saved.get("DISCORD_GUILD_ID", "")
+        routes = saved.get("DISCORD_SERVER_CHANNELS", f"{legacy}={saved.get('DISCORD_CHANNEL_IDS', '')}" if legacy else "")
+        self.servers.insert("1.0", routes.replace(";", "\n"))
+        self.dm = tk.BooleanVar(value=values.get("DISCORD_DM_ENABLED", "1") == "1")
+        ttk.Checkbutton(servers, text="個人チャットに返信する（利用者IDの設定を適用）", variable=self.dm).pack(anchor="w")
         self.personality = tk.Text(persona, wrap="word", height=12, width=50, undo=True)
         self.personality.pack(fill="both", expand=True)
         note = ROOT / "share.md"
@@ -99,6 +109,9 @@ class Settings:
             (ROOT / "shared_files").mkdir(exist_ok=True)
         else:
             self.rules = {}
+        if legacy:
+            for rule in self.rules.values():
+                rule.setdefault("guild_id", legacy)
         self.listing = tk.Listbox(files, exportselection=False)
         self.listing.pack(fill="both", expand=True)
         self.refresh_files()
@@ -147,7 +160,7 @@ class Settings:
             ("name", "登録名", old or ""), ("path", "フォルダー", rule.get("path", "")),
             ("description", "用途", rule.get("description", "")),
             ("keywords", "キーワード（カンマ区切り）", ", ".join(rule.get("keywords", []))),
-            ("guild_id", "対象サーバー ID（任意）", rule.get("guild_id", self.fields["DISCORD_GUILD_ID"].get())))):
+            ("guild_id", "対象サーバー ID", rule.get("guild_id", self.servers.get("1.0", "1.end").partition("=")[0].strip())))):
             ttk.Label(dialog, text=label).grid(row=i, column=0, sticky="w", padx=6, pady=4)
             fields[key] = tk.StringVar(value=value)
             ttk.Entry(dialog, textvariable=fields[key], width=44).grid(row=i, column=1)
@@ -168,10 +181,9 @@ class Settings:
             config.update(path=fields["path"].get().strip(), description=fields["description"].get(),
                           keywords=[v.strip() for v in fields["keywords"].get().split(",") if v.strip()])
             guild = fields["guild_id"].get().strip()
-            if guild:
-                if not guild.isascii() or not guild.isdecimal() or int(guild) < 1:
-                    return messagebox.showerror("サーバー ID", "半角数字で指定してください。", parent=dialog)
-                config["guild_id"] = guild
+            if not guild.isascii() or not guild.isdecimal() or int(guild) < 1:
+                return messagebox.showerror("サーバー ID", "半角数字で指定してください。", parent=dialog)
+            config["guild_id"] = guild
             updated = {n: r for n, r in self.rules.items() if n != old}
             updated[name] = config
             try:
@@ -187,6 +199,8 @@ class Settings:
     def save(self):
         try:
             values = {k: v.get().strip() for k, v in self.fields.items()}
+            values["DISCORD_SERVER_CHANNELS"] = ";".join(self.servers.get("1.0", "end-1c").strip().splitlines())
+            values["DISCORD_DM_ENABLED"] = "1" if self.dm.get() else "0"
             personality = self.personality.get("1.0", "end-1c")
             validate(values, personality, self.rules)
             with tempfile.TemporaryDirectory(dir=ROOT) as temp:
