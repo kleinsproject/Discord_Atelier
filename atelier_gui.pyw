@@ -1,6 +1,5 @@
 """Local Windows settings and process controls for Discord Atelier."""
 import json
-import ctypes
 import math
 import os
 import shutil
@@ -275,12 +274,15 @@ class Settings:
 
 if __name__ == "__main__":
     from tray import start_tray
+    from atelier.windows_icon import init_process, setup_window
     start_tray()
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DiscordAtelier.Settings")
+    init_process()
     app = tk.Tk()
-    app.iconbitmap(default=str(ROOT / "assets" / "atelier.ico"))
+    app.withdraw()
     try:
         Settings(app)
+        setup_window(app)
+        app.deiconify()
         app.mainloop()
     except (OSError, ValueError) as exc:
         messagebox.showerror("起動できません", str(exc))

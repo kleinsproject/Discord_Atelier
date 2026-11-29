@@ -9,6 +9,8 @@ if ($Action -eq 'Launcher') {
     $link.IconLocation = (Join-Path $PSScriptRoot 'assets\atelier.ico') + ',0'
     $link.WorkingDirectory = $PSScriptRoot
     $link.Save()
+    & (Join-Path $PSScriptRoot '.venv\Scripts\python.exe') (Join-Path $PSScriptRoot 'atelier\windows_icon.py')
+    if ($LASTEXITCODE) { throw 'Could not set the launcher application ID.' }
     return
 }
 if ($Action -in 'Status','Stop','Restart','Start') {
