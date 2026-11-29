@@ -14,6 +14,7 @@ from dotenv import dotenv_values, set_key
 
 from atelier.core import ids
 from atelier.shared_files import SharedFiles
+from atelier.version import installed_version, running_version
 
 ROOT = Path(__file__).resolve().parent
 FIELDS = {
@@ -67,6 +68,8 @@ class Settings:
         shell.pack(fill="both", expand=True)
         self.status = ttk.Label(shell, text="稼働状態を確認中…")
         self.status.pack(anchor="w", pady=(0, 8))
+        self.version = ttk.Label(shell)
+        self.version.pack(anchor="w", pady=(0, 6))
         tabs = ttk.Notebook(shell)
         tabs.pack(fill="both", expand=True)
         env = ttk.Frame(tabs, padding=12)
@@ -215,6 +218,7 @@ class Settings:
         self.refresh()
 
     def refresh(self):
+        self.version.config(text=f"アプリ {installed_version()}　／　稼働版 {running_version()}")
         try:
             running = control("Status") == "running"
             self.startup.set(control("Check") == "enabled")

@@ -15,6 +15,8 @@ try {
     $tray.Icon = $icon
     $tray.Text = 'Discord Atelier'
     $menu = [Windows.Forms.ContextMenuStrip]::new()
+    $version = $menu.Items.Add('バージョンを確認中…')
+    $version.Enabled = $false
     $summary = $menu.Items.Add('月間API予算')
     $summary.Enabled = $false
     $detail = $menu.Items.Add('使用額を確認中…')
@@ -41,9 +43,11 @@ try {
             $raw = & $python (Join-Path $PSScriptRoot 'tray.py') 2>$null
             if ($LASTEXITCODE -ne 0) { throw 'budget' }
             $b = $raw | ConvertFrom-Json
+            $version.Text = 'アプリ {0}　／　稼働版 {1}' -f $b.installed,$b.running
             $summary.Text = '月間API予算 ${0}（毎月{1}日更新）' -f $b.budget,$b.renewal
             $detail.Text = if ($b.supported) { '推定使用 ${0:F4}　残り {1:F1}%' -f $b.spent,$b.percent } else { '現在のモデルは使用額の推定対象外です' }
         } catch {
+            $version.Text = 'バージョンを取得できません'
             $summary.Text = '月間API予算'
             $detail.Text = '使用額を取得できません。設定を確認してください。'
         }

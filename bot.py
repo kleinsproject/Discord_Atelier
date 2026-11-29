@@ -17,6 +17,7 @@ from cogs.chat import ChatCog
 from atelier.core import Quota, ids, load_note
 from atelier.sessions import Sessions, battery_cycle
 from atelier.shared_files import SharedFiles
+from atelier.version import record_running_version
 
 HERE = Path(__file__).resolve().parent
 
@@ -127,6 +128,7 @@ def main():
         logging.getLogger("httpx").setLevel(logging.WARNING)
         if os.name == "nt":
             from tray import start_tray
+            record_running_version(data)
             start_tray()
         asyncio.run(run())
 
