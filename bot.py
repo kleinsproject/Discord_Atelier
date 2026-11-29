@@ -126,6 +126,9 @@ def main():
                 msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError:
                 return
+            if os.fstat(guard.fileno()).st_size == 0:
+                guard.write(b"1")
+                guard.flush()
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s",
                             handlers=[RotatingFileHandler(data / "bot.log", maxBytes=500000,
                                                           backupCount=2, encoding="utf-8")])

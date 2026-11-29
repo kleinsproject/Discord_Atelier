@@ -49,11 +49,20 @@ def running_version(root=ROOT):
 
     try:
         with (root / "data/instance.lock").open("r+b") as lock:
-            try:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError:
-                return (root / "data/running-version.txt").read_text(encoding="utf8").strip()
-            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            if os.fstat(lock.fileno()).st_size:
+                # A Windows byte-range lock denies this read while the bot owns it.
+                # Reading cannot steal the lock from a bot that is just starting.
+                try:
+                    lock.read(1)
+                except PermissionError:
+                    return (root / "data/running-version.txt").read_text(encoding="utf8").strip()
+            else:
+                # Compatibility with an already running bot using the old empty file.
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return (root / "data/running-version.txt").read_text(encoding="utf8").strip()
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
     except FileNotFoundError:
         if (root / "data/instance.lock").exists():
             return UNKNOWN

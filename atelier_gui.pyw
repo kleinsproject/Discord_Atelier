@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import tempfile
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -60,6 +62,11 @@ def validate(values, personality, rules):
 class Settings:
     def __init__(self, window):
         self.window = window
+        self.reader = ThreadPoolExecutor(max_workers=1)
+        self.refresh_timer = None
+        self.pending_version = None
+        self.restart_until = 0
+        window.protocol("WM_DELETE_WINDOW", self.close)
         window.title("Discord Atelier")
         window.minsize(660, 570)
         window.option_add("*Font", "{Yu Gothic UI} 10")
@@ -128,7 +135,7 @@ class Settings:
         for label, callback in (("保存", self.save), ("保存して起動・再起動", self.apply),
                                 ("停止", lambda: self.action("Stop")), ("状態確認", self.refresh)):
             ttk.Button(foot, text=label, command=callback).pack(side="left", padx=2)
-        window.after(100, self.refresh)
+        self.refresh_timer = window.after(100, self.refresh)
 
     def refresh_files(self):
         self.listing.delete(0, "end")
@@ -227,18 +234,43 @@ class Settings:
     def action(self, action):
         try:
             control(action)
+            self.restart_until = monotonic() + 12 if action == "Restart" else 0
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             messagebox.showerror("操作できません", str(exc))
         self.refresh()
 
     def refresh(self):
-        self.version.config(text=f"アプリ {installed_version()}　／　稼働版 {running_version()}")
         try:
-            running = control("Status") == "running"
             self.startup.set(control("Check") == "enabled")
-            self.status.config(text="Botプロセスは起動中" if running else "Botプロセスは停止中")
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
-            self.status.config(text="状態を確認できません：" + str(exc))
+            messagebox.showerror("自動起動設定を確認できません", str(exc))
+        self.poll_versions()
+
+    def poll_versions(self):
+        if self.refresh_timer is not None:
+            self.window.after_cancel(self.refresh_timer)
+        if self.pending_version is None:
+            self.pending_version = self.reader.submit(installed_version)
+        if self.pending_version.done():
+            installed = self.pending_version.result()
+            self.pending_version = None
+            running = running_version()
+            if running == "停止中" and monotonic() < self.restart_until:
+                running = "起動待ち"
+            self.version.config(text=f"アプリ {installed}　／　稼働版 {running}")
+            status = {"停止中": "Botプロセスは停止中", "起動待ち": "Botを起動しています…",
+                      "不明": "稼働版を確認できません"}
+            self.status.config(text=status.get(running, "Botプロセスは起動中"))
+            delay = 500 if running == "起動待ち" else 3000
+        else:
+            delay = 100
+        self.refresh_timer = self.window.after(delay, self.poll_versions)
+
+    def close(self):
+        if self.refresh_timer is not None:
+            self.window.after_cancel(self.refresh_timer)
+        self.reader.shutdown(wait=False, cancel_futures=True)
+        self.window.destroy()
 
 
 if __name__ == "__main__":
