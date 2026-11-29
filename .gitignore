@@ -1,0 +1,13 @@
+.env
+share.md
+.venv/
+__pycache__/
+data/
+shared_files/
+file_access.json
+/build/
+/source/
+*.py[cod]
+.env.*
+!.env.example
+*.lnk

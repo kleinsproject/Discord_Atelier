@@ -1,0 +1,4 @@
+discord.py==2.7.1
+openai==2.54.0
+python-dotenv==1.2.4
+emoji==2.15.0
