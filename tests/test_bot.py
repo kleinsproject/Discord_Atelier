@@ -69,6 +69,30 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                 await client.setup_hook()
                 self.assertIsInstance(client.get_cog("ChatCog"), ChatCog)
 
+    async def test_only_an_intervening_speaker_in_this_channel_triggers_reply(self):
+        async def observe(message_id, author_id, target):
+            message = NS(**vars(self.msg))
+            message.id, message.channel = message_id, target
+            message.author = NS(id=author_id, bot=False)
+            message.content = ""
+            message.mentions = []
+            await self.cog.on_message(message)
+
+        self.bot.routes[1].add(self.other.id)
+        await observe(101, 8, self.other)
+        await observe(102, self.msg.author.id, self.source)
+        await self.cog.send_text(self.msg, "通常投稿")
+        self.source.send.assert_awaited_once_with("通常投稿")
+
+        await observe(103, 8, self.source)
+        await observe(104, self.msg.author.id, self.source)
+        self.msg.to_reference = MagicMock(return_value="original")
+        await self.cog.send_text(self.msg, "あ" * 2001)
+        self.msg.to_reference.assert_called_once_with(fail_if_not_exists=False)
+        self.assertEqual(self.source.send.await_args_list[-2].kwargs,
+                         dict(reference="original", mention_author=False))
+        self.source.send.assert_awaited_with("あ")
+
     async def test_concurrent_dm_contexts(self):
         self.bot.allowed_users = None
         self.bot.sessions.append(2, [], "サーバー専用", "内部情報")
@@ -88,7 +112,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("tools", kwargs)
             self.assertNotIn("内部情報", str(kwargs))
         for msg in (a, b):
-            msg.reply.assert_awaited_once_with("返信", mention_author=False)
+            msg.channel.send.assert_awaited_once_with("返信")
         self.bot.dm_enabled = False
         await self.cog.on_message(a)
         self.assertEqual(self.bot.ai.responses.create.await_count, 2)
@@ -115,7 +139,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.bot.ai.responses.create.side_effect = [NS(output=[call]), NS(output=[], output_text="限定回答")]
         self.msg.content = "<@55> 企画の会話を探して"
         await self.cog.on_message(self.msg)
-        self.msg.reply.assert_awaited_once_with("限定回答", mention_author=False)
+        self.msg.channel.send.assert_awaited_once_with("限定回答")
         self.msg.author.send.assert_not_awaited()
         self.assertEqual(len(self.bot.sessions.read(2)), 2)
 
@@ -162,7 +186,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_message(self.msg)
         doc = json.loads(self.bot.ai.responses.create.await_args.kwargs["input"][-1]["output"])
         self.assertEqual(doc["text"], "土曜日")
-        self.msg.reply.assert_awaited_with("土曜日です", mention_author=False)
+        self.msg.channel.send.assert_awaited_with("土曜日です")
 
     async def test_multiroot_access(self):
         root = self.path / "shared_files"
@@ -265,7 +289,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_message(self.msg)
         self.assertEqual(people.read_text(encoding="utf8").strip(), "A：ドット絵担当")
         self.assertEqual(self.bot.ai.responses.create.await_count, 2)
-        self.msg.reply.assert_not_awaited()
+        self.msg.channel.send.assert_not_awaited()
 
     async def test_bot_role_trigger(self):
         role = NS(mention="<@&77>")
@@ -304,7 +328,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_message(self.msg)
         self.bot.ai.responses.create.assert_awaited_once()
         self.msg.add_reaction.assert_awaited_once_with("🎉")
-        self.msg.reply.assert_not_awaited()
+        self.msg.channel.send.assert_not_awaited()
         self.msg.channel.typing.assert_not_called()
         self.assertEqual(self.bot.quota.used, 0)
 
@@ -319,7 +343,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_message(self.msg)
         decision = json.loads(self.bot.ai.responses.create.await_args.kwargs["input"])
         self.assertIn("ゆらと呼んで", decision["recent"][0])
-        self.msg.reply.assert_not_awaited()
+        self.msg.channel.send.assert_not_awaited()
 
     async def test_incomplete_decision_reacts_in_channel(self):
         self.msg.mentions = []
@@ -327,7 +351,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                                                        output_text="", output=[])
         await self.cog.on_message(self.msg)
         self.msg.add_reaction.assert_awaited_once_with("💸")
-        self.msg.reply.assert_not_awaited()
+        self.msg.channel.send.assert_not_awaited()
 
     async def test_model_error_reactions(self):
         for status, code, headers, emoji in [
@@ -341,7 +365,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                 await self.cog.on_message(self.msg)
                 self.msg.add_reaction.assert_awaited_once_with(emoji)
                 self.msg.add_reaction.reset_mock()
-        self.msg.reply.assert_not_awaited()
+        self.msg.channel.send.assert_not_awaited()
 
     async def test_invalid_decision_and_timeout(self):
         self.msg.mentions = []
@@ -353,7 +377,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.msg.add_reaction.assert_not_awaited()
             self.msg.add_reaction.reset_mock()
-        self.msg.reply.assert_not_awaited()
+        self.msg.channel.send.assert_not_awaited()
 
     def test_search_large_loadmap(self):
         folder = self.path / "shared_files" / "Mod" / ".claude"
@@ -418,7 +442,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.msg.mentions = []
         self.msg.content = "アトリエ、一個前に送信したメッセージをそのまま送信して"
         await self.cog.on_message(self.msg)
-        self.msg.reply.assert_awaited_once_with("りんご", mention_author=False)
+        self.msg.channel.send.assert_awaited_once_with("りんご")
         self.bot.ai.responses.create.assert_not_awaited()
 
     async def test_budget_and_permissions(self):
@@ -435,7 +459,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
     async def test_ignores_other_users(self):
         self.msg.author.id = 9
         await self.cog.on_message(self.msg)
-        self.msg.reply.assert_not_awaited()
+        self.msg.channel.send.assert_not_awaited()
         self.bot.ai.responses.create.assert_not_awaited()
 
 

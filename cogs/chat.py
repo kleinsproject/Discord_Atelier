@@ -201,6 +201,7 @@ class ChatCog(commands.Cog):
         self.locks = defaultdict(asyncio.Lock)
         self.blocked = False
         self.recent = defaultdict(lambda: deque(maxlen=5))
+        self.last_post_by_author = defaultdict(dict)
         self.judging = set()
         self.judgments = Quota(daily=bot.ambient_limit, cooldown=0)
         self.people_checks = Quota(daily=4, cooldown=1800)
@@ -333,13 +334,13 @@ class ChatCog(commands.Cog):
         bot = self.bot
         text = msg.content.strip()
         if not text or len(text) > MAX_QUESTION:
-            await msg.reply("質問を1〜1200文字で書いてください。", mention_author=False)
+            await self.send_text(msg, "質問を1〜1200文字で書いてください。")
             return
         if self.blocked:
             await self.report_failure(msg, "dm", ModelFailure("insufficient_quota"))
             return
         if not bot.quota.take(msg.author.id):
-            await msg.reply("利用上限または連投制限です。", mention_author=False)
+            await self.send_text(msg, "利用上限または連投制限です。")
             return
         key = f"dm:{msg.channel.id}:{msg.author.id}"
         try:
@@ -364,14 +365,22 @@ class ChatCog(commands.Cog):
     @commands.Cog.listener()
     async def on_message(self, msg):
         bot = self.bot
-        if msg.webhook_id or not bot.user:
+        if not bot.user:
             return
         if msg.guild is None:
-            if (bot.dm_enabled and isinstance(msg.channel, discord.DMChannel) and not msg.author.bot
+            if (not msg.webhook_id and bot.dm_enabled and isinstance(msg.channel, discord.DMChannel) and not msg.author.bot
                     and (bot.allowed_users is None or msg.author.id in bot.allowed_users)):
                 await self.reply_dm(msg)
             return
         if msg.channel.id not in bot.routes.get(msg.guild.id, ()):
+            return
+        if msg.author.id != bot.user.id:
+            # The two most recent distinct authors suffice even if the requester posts again.
+            posts = self.last_post_by_author[msg.channel.id]
+            posts[msg.author.id] = max(posts.get(msg.author.id, 0), msg.id)
+            if len(posts) > 2:
+                del posts[min(posts, key=posts.get)]
+        if msg.webhook_id:
             return
         self.last_activity = monotonic()
         name = msg.guild.me.display_name if msg.guild.me else bot.user.display_name
@@ -433,7 +442,7 @@ class ChatCog(commands.Cog):
         log.info("Received Discord request message=%s trigger=%s", msg.id,
                  "mention" if direct else "sole-role-recipient" if role_ping else "reply" if reply else "context" if ambient else "name")
         if not question or len(question) > MAX_QUESTION:
-            await msg.reply("質問を1〜1200文字で書いてください。", mention_author=False)
+            await self.send_text(msg, "質問を1〜1200文字で書いてください。")
             return
         try:
             if not ambient and question.startswith("共有資料「"):
@@ -448,7 +457,7 @@ class ChatCog(commands.Cog):
                 except UnicodeDecodeError:
                     raise ValueError("共有資料をUTF-8で保存してください。")
                 if edited:
-                    await msg.reply(edited, mention_author=False)
+                    await self.send_text(msg, edited)
                     return
             source = source_for(msg, question)
             if not readable(source, msg):
@@ -480,12 +489,12 @@ class ChatCog(commands.Cog):
                 await self.deliver(msg, answer, exact)
                 bot.sessions.append(msg.channel.id, turns, prompt, answer)
         except ValueError as e:
-            await msg.reply(str(e), mention_author=False)
+            await self.send_text(msg, str(e))
         except (OpenAIError, TimeoutError, ModelFailure) as e:
             await self.report_failure(msg, "answer", e)
         except (OSError, discord.HTTPException):
             log.warning("Discord or local storage unavailable", exc_info=True)
-            await msg.reply("取得または送信に失敗しました。権限や接続を確認してください。", mention_author=False)
+            await self.send_text(msg, "取得または送信に失敗しました。権限や接続を確認してください。")
 
     async def deliver(self, msg, answer, exact):
         reactions, body = ([], answer) if exact else split_leading_emojis(answer)
@@ -497,6 +506,16 @@ class ChatCog(commands.Cog):
                 fallback.append(reaction)
         if fallback:
             body = " ".join(fallback) + " " + body
+        await self.send_text(msg, body)
+
+    async def send_text(self, msg, body):
+        referenced = False
         for start in range(0, len(body), 2000):
-            await msg.reply(body[start:start+2000], mention_author=False)
+            chunk = body[start:start+2000]
+            posts = self.last_post_by_author.get(msg.channel.id, {})
+            if not referenced and any(author != msg.author.id and post > msg.id for author, post in posts.items()):
+                await msg.channel.send(chunk, reference=msg.to_reference(fail_if_not_exists=False), mention_author=False)
+                referenced = True
+            else:
+                await msg.channel.send(chunk)
 
