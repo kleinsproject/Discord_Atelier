@@ -13,6 +13,7 @@ from openai import APITimeoutError, OpenAIError
 from atelier.core import MAX_QUESTION, Quota, load_note
 from atelier.history import History, TOOLS, function, string, readable, shareable, source_for
 from atelier.reactions import split_leading_emojis
+from atelier.key_status import key_failure, save_status
 
 log = logging.getLogger("atelier.chat")
 INSTRUCTIONS = (
@@ -79,6 +80,8 @@ class ModelFailure(Exception):
 
 
 def failure_emoji(error):
+    if key_failure(error):
+        return "🔑"
     status = getattr(error, "status_code", None)
     code = getattr(error, "code", None)
     if status is not None and 500 <= status <= 599 or code == "server_error":
@@ -100,7 +103,14 @@ def check_response(result):
 
 
 async def model_response(bot, **kwargs):
-    response = await bot.ai.responses.create(**kwargs)
+    try:
+        response = await bot.ai.responses.create(**kwargs)
+    except OpenAIError as error:
+        status = key_failure(error)
+        if status:
+            save_status(bot.sessions.path.parent, status)
+        raise
+    save_status(bot.sessions.path.parent, "")
     if getattr(response, "usage", None):
         bot.record_usage(response.usage)
     return response

@@ -15,6 +15,7 @@ from cogs.chat import ChatCog, generate
 from atelier.core import Quota
 from atelier.history import History, source_for
 from atelier.sessions import Sessions
+from atelier.key_status import check_key, key_notice
 from atelier.shared_files import SharedFiles
 
 
@@ -66,7 +67,9 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         env = dict(DISCORD_USER_IDS="3", DISCORD_GUILD_ID="1", DISCORD_CHANNEL_IDS="2", OPENAI_API_KEY="test")
         with patch.dict(entry.os.environ, env), patch.object(entry, "HERE", self.path):
             async with entry.PixolBot(True) as client:
-                await client.setup_hook()
+                with patch.object(client.ai.models, "retrieve", new_callable=AsyncMock) as probe:
+                    await client.setup_hook()
+                    probe.assert_awaited_once_with(client.model, timeout=6)
                 self.assertIsInstance(client.get_cog("ChatCog"), ChatCog)
 
     async def test_only_an_intervening_speaker_in_this_channel_triggers_reply(self):
@@ -366,6 +369,21 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                 self.msg.add_reaction.assert_awaited_once_with(emoji)
                 self.msg.add_reaction.reset_mock()
         self.msg.channel.send.assert_not_awaited()
+
+    async def test_expired_key_startup_reaction_and_recovery(self):
+        response = httpx.Response(401, request=httpx.Request("GET", "https://example.invalid"))
+        error = APIStatusError("Unauthorized", response=response, body={
+            "code": "invalid_api_key", "message": "The API key has expired."})
+        self.bot.ai.models = NS(retrieve=AsyncMock(side_effect=error))
+        await check_key(self.bot)
+        self.assertIn("有効期限が切れました", key_notice(self.path))
+        self.bot.ai.responses.create.side_effect = error
+        await self.cog.on_message(self.msg)
+        self.msg.add_reaction.assert_awaited_once_with("🔑")
+        self.bot.ai.responses.create.side_effect = None
+        self.bot.ai.responses.create.return_value = NS(output=[], output_text="復帰")
+        await self.cog.on_message(self.msg)
+        self.assertEqual(key_notice(self.path), "")
 
     async def test_invalid_decision_and_timeout(self):
         self.msg.mentions = []

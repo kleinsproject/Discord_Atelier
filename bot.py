@@ -15,6 +15,7 @@ from openai import AsyncOpenAI
 
 from cogs.chat import ChatCog
 from atelier.core import Quota, ids, load_note, server_channels
+from atelier.key_status import check_key
 from atelier.sessions import Sessions, battery_cycle
 from atelier.shared_files import SharedFiles
 from atelier.version import record_running_version
@@ -59,6 +60,7 @@ class PixolBot(commands.Bot):
         self.last_update = -float("inf")
 
     async def setup_hook(self):
+        await check_key(self)
         await self.add_cog(ChatCog(self))
         self.add_listener(self.on_sent_message, "on_message")
 

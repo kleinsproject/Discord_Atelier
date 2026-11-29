@@ -45,7 +45,7 @@ try {
             $b = $raw | ConvertFrom-Json
             $version.Text = 'アプリ {0}　／　稼働版 {1}' -f $b.installed,$b.running
             $summary.Text = '月間API予算 ${0}（毎月{1}日更新）' -f $b.budget,$b.renewal
-            $detail.Text = if ($b.supported) { '推定使用 ${0:F4}　残り {1:F1}%' -f $b.spent,$b.percent } else { '現在のモデルは使用額の推定対象外です' }
+            $detail.Text = if ($b.key_notice) { $b.key_notice } elseif ($b.supported) { '推定使用 ${0:F4}　残り {1:F1}%' -f $b.spent,$b.percent } else { '現在のモデルは使用額の推定対象外です' }
         } catch {
             $version.Text = 'バージョンを取得できません'
             $summary.Text = '月間API予算'

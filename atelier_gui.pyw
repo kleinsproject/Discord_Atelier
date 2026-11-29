@@ -14,6 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 from dotenv import dotenv_values, set_key
 
 from atelier.core import ids, server_channels
+from atelier.key_status import key_notice
 from atelier.shared_files import SharedFiles
 from atelier.version import installed_version, running_version
 
@@ -259,7 +260,9 @@ class Settings:
             self.version.config(text=f"アプリ {installed}　／　稼働版 {running}")
             status = {"停止中": "Botプロセスは停止中", "起動待ち": "Botを起動しています…",
                       "不明": "稼働版を確認できません"}
-            self.status.config(text=status.get(running, "Botプロセスは起動中"))
+            label = status.get(running, "Botプロセスは起動中")
+            notice = key_notice(ROOT / "data")
+            self.status.config(text=f"{label}　／　{notice}" if notice else label)
             delay = 500 if running == "起動待ち" else 3000
         else:
             delay = 100
