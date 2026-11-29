@@ -1,0 +1,236 @@
+"""Local Windows settings and process controls for Discord Atelier."""
+import json
+import ctypes
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+from dotenv import dotenv_values, set_key
+
+from atelier.core import ids
+from atelier.shared_files import SharedFiles
+
+ROOT = Path(__file__).resolve().parent
+FIELDS = {
+    "DISCORD_TOKEN": "Discord Bot トークン", "OPENAI_API_KEY": "OpenAI API キー",
+    "DISCORD_GUILD_ID": "サーバー ID", "DISCORD_CHANNEL_IDS": "チャンネル ID（複数はカンマ区切り）",
+    "DISCORD_USER_IDS": "利用者 ID（空欄で全員）", "BOT_NAME": "呼び名（任意）",
+    "OPENAI_MODEL": "回答モデル", "DAILY_CALL_LIMIT": "1日の回答上限",
+    "AMBIENT_DAILY_LIMIT": "1日の返信判定上限", "BATTERY_MONTHLY_USD": "月間予算（ドル）",
+    "BATTERY_RENEWAL_DAY": "予算の更新日",
+}
+
+
+def control(action):
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                             str(ROOT / "install-startup.ps1"), "-Action", action],
+                            capture_output=True, text=True, errors="replace", timeout=20,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "Windowsでの操作に失敗しました。")
+    return result.stdout.strip()
+
+
+def validate(values, personality, rules):
+    for key in ("DISCORD_TOKEN", "OPENAI_API_KEY", "OPENAI_MODEL"):
+        if not values[key]:
+            raise ValueError(FIELDS[key] + "を入力してください。")
+    if len(ids(values["DISCORD_GUILD_ID"])) != 1:
+        raise ValueError("サーバー ID は1つ指定してください。")
+    ids(values["DISCORD_CHANNEL_IDS"])
+    if values["DISCORD_USER_IDS"]:
+        ids(values["DISCORD_USER_IDS"])
+    for key, low, high in (("DAILY_CALL_LIMIT", 1, 1000), ("AMBIENT_DAILY_LIMIT", 0, 1000),
+                           ("BATTERY_RENEWAL_DAY", 1, 31)):
+        if not values[key].isdecimal() or not low <= int(values[key]) <= high:
+            raise ValueError(f"{FIELDS[key]}は {low}〜{high} の整数で指定してください。")
+    budget = float(values["BATTERY_MONTHLY_USD"])
+    if not math.isfinite(budget) or budget <= 0:
+        raise ValueError("月間予算は正の金額で指定してください。")
+    if len(personality.encode()) > 12000:
+        raise ValueError("人格設定は12,000バイト以内で入力してください。")
+    SharedFiles(ROOT, int(values["DISCORD_GUILD_ID"]), rules=rules)
+
+
+class Settings:
+    def __init__(self, window):
+        self.window = window
+        window.title("Discord Atelier")
+        window.minsize(660, 570)
+        window.option_add("*Font", "{Yu Gothic UI} 10")
+        shell = ttk.Frame(window, padding=14)
+        shell.pack(fill="both", expand=True)
+        self.status = ttk.Label(shell, text="稼働状態を確認中…")
+        self.status.pack(anchor="w", pady=(0, 8))
+        tabs = ttk.Notebook(shell)
+        tabs.pack(fill="both", expand=True)
+        env = ttk.Frame(tabs, padding=12)
+        persona = ttk.Frame(tabs, padding=12)
+        files = ttk.Frame(tabs, padding=12)
+        for page, title in ((env, "接続・利用設定"), (persona, "人格"), (files, "共有フォルダー")):
+            tabs.add(page, text=title)
+        values = dotenv_values(ROOT / ".env.example", interpolate=False)
+        values.update(dotenv_values(ROOT / ".env", interpolate=False))
+        self.fields = {}
+        env.columnconfigure(1, weight=1)
+        for row, (key, label) in enumerate(FIELDS.items()):
+            ttk.Label(env, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
+            var = tk.StringVar(value=values.get(key) or "")
+            self.fields[key] = var
+            ttk.Entry(env, textvariable=var, show="*" if key in {"DISCORD_TOKEN", "OPENAI_API_KEY"} else "").grid(
+                row=row, column=1, sticky="ew")
+        self.personality = tk.Text(persona, wrap="word", height=12, width=50, undo=True)
+        self.personality.pack(fill="both", expand=True)
+        note = ROOT / "share.md"
+        self.personality.insert("1.0", (note if note.exists() else ROOT / "share.example.md").read_text(encoding="utf-8-sig"))
+        config = ROOT / "file_access.json"
+        if config.exists():
+            self.rules = json.loads(config.read_text(encoding="utf-8-sig"))
+        elif (ROOT / ".env").exists():
+            self.rules = {"共有": {"path": "shared_files", "read": True, "edit": True}}
+            (ROOT / "shared_files").mkdir(exist_ok=True)
+        else:
+            self.rules = {}
+        self.listing = tk.Listbox(files, exportselection=False)
+        self.listing.pack(fill="both", expand=True)
+        self.refresh_files()
+        toolbar = ttk.Frame(files)
+        toolbar.pack(fill="x", pady=5)
+        for label, callback in (("追加", lambda: self.folder_dialog(None)), ("編集", self.edit_folder),
+                                ("登録を外す", self.remove_folder)):
+            ttk.Button(toolbar, text=label, command=callback).pack(side="left", padx=2)
+        foot = ttk.Frame(shell)
+        foot.pack(fill="x", pady=(10, 0))
+        self.startup = tk.BooleanVar()
+        ttk.Checkbutton(foot, text="ログオン時に起動", variable=self.startup,
+                        command=lambda: self.action("Enable" if self.startup.get() else "Disable")).pack(side="left")
+        for label, callback in (("保存", self.save), ("保存して起動・再起動", self.apply),
+                                ("停止", lambda: self.action("Stop")), ("状態確認", self.refresh)):
+            ttk.Button(foot, text=label, command=callback).pack(side="left", padx=2)
+        window.after(100, self.refresh)
+
+    def refresh_files(self):
+        self.listing.delete(0, "end")
+        for name, rule in self.rules.items():
+            self.listing.insert("end", f"{name}    {rule['path']}")
+
+    def selected(self):
+        index = self.listing.curselection()
+        return list(self.rules)[index[0]] if index else None
+
+    def edit_folder(self):
+        name = self.selected()
+        if name:
+            self.folder_dialog(name)
+
+    def remove_folder(self):
+        name = self.selected()
+        if name:
+            del self.rules[name]
+            self.refresh_files()
+
+    def folder_dialog(self, old):
+        dialog = tk.Toplevel(self.window)
+        dialog.title("共有フォルダー")
+        dialog.transient(self.window)
+        rule = self.rules.get(old, {})
+        fields = {}
+        for i, (key, label, value) in enumerate((
+            ("name", "登録名", old or ""), ("path", "フォルダー", rule.get("path", "")),
+            ("description", "用途", rule.get("description", "")),
+            ("keywords", "キーワード（カンマ区切り）", ", ".join(rule.get("keywords", []))),
+            ("guild_id", "対象サーバー ID（任意）", rule.get("guild_id", self.fields["DISCORD_GUILD_ID"].get())))):
+            ttk.Label(dialog, text=label).grid(row=i, column=0, sticky="w", padx=6, pady=4)
+            fields[key] = tk.StringVar(value=value)
+            ttk.Entry(dialog, textvariable=fields[key], width=44).grid(row=i, column=1)
+        def browse():
+            path = filedialog.askdirectory(parent=dialog, mustexist=True)
+            if path:
+                fields["path"].set(path)
+        ttk.Button(dialog, text="参照", command=browse).grid(row=1, column=2)
+        flags = {}
+        for i, (key, label) in enumerate((("read", "閲覧"), ("edit", "所有者が編集"), ("sandbox", "Botが自主的に編集"))):
+            flags[key] = tk.BooleanVar(value=rule.get(key, key == "read"))
+            ttk.Checkbutton(dialog, text=label, variable=flags[key]).grid(row=5, column=i)
+        def accept():
+            name = fields["name"].get().strip()
+            if name != old and name in self.rules:
+                return messagebox.showerror("登録名", "同じ登録名があります。", parent=dialog)
+            config = {key: var.get() for key, var in flags.items()}
+            config.update(path=fields["path"].get().strip(), description=fields["description"].get(),
+                          keywords=[v.strip() for v in fields["keywords"].get().split(",") if v.strip()])
+            guild = fields["guild_id"].get().strip()
+            if guild:
+                if not guild.isascii() or not guild.isdecimal() or int(guild) < 1:
+                    return messagebox.showerror("サーバー ID", "半角数字で指定してください。", parent=dialog)
+                config["guild_id"] = guild
+            updated = {n: r for n, r in self.rules.items() if n != old}
+            updated[name] = config
+            try:
+                SharedFiles(ROOT, rules=updated)
+            except (ValueError, OSError) as exc:
+                return messagebox.showerror("登録できません", str(exc), parent=dialog)
+            self.rules = updated
+            self.refresh_files()
+            dialog.destroy()
+        ttk.Button(dialog, text="設定に追加", command=accept).grid(row=6, column=1, pady=6)
+        dialog.grab_set()
+
+    def save(self):
+        try:
+            values = {k: v.get().strip() for k, v in self.fields.items()}
+            personality = self.personality.get("1.0", "end-1c")
+            validate(values, personality, self.rules)
+            with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+                staged = Path(temp)
+                env = staged / ".env"
+                if (ROOT / ".env").exists():
+                    shutil.copyfile(ROOT / ".env", env)
+                for key, value in values.items():
+                    set_key(env, key, value)
+                (staged / "share.md").write_text(personality, encoding="utf8")
+                (staged / "file_access.json").write_text(json.dumps(self.rules, ensure_ascii=False, indent=2), encoding="utf8")
+                for filename in ("share.md", "file_access.json", ".env"):
+                    os.replace(staged / filename, ROOT / filename)
+            self.status.config(text="設定を保存しました。接続・フォルダーの変更は再起動で反映します。")
+            return True
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("設定を保存できません", str(exc))
+            return False
+
+    def apply(self):
+        if self.save():
+            self.action("Restart")
+
+    def action(self, action):
+        try:
+            control(action)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            messagebox.showerror("操作できません", str(exc))
+        self.refresh()
+
+    def refresh(self):
+        try:
+            running = control("Status") == "running"
+            self.startup.set(control("Check") == "enabled")
+            self.status.config(text="Botプロセスは起動中" if running else "Botプロセスは停止中")
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            self.status.config(text="状態を確認できません：" + str(exc))
+
+
+if __name__ == "__main__":
+    from tray import start_tray
+    start_tray()
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DiscordAtelier.Settings")
+    app = tk.Tk()
+    app.iconbitmap(default=str(ROOT / "assets" / "atelier.ico"))
+    try:
+        Settings(app)
+        app.mainloop()
+    except (OSError, ValueError) as exc:
+        messagebox.showerror("起動できません", str(exc))
