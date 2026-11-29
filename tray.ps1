@@ -35,6 +35,8 @@ try {
     } })
     $portal = $menu.Items.Add('Discord Developer Portal を開く')
     $portal.add_Click({ Invoke-TrayAction { Start-Process 'https://discord.com/developers/applications' } })
+    $apiKeys = $menu.Items.Add('OpenAI API Keys を開く')
+    $apiKeys.add_Click({ Invoke-TrayAction { Start-Process 'https://platform.openai.com/api-keys' } })
     $null = $menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
     $exitItem = $menu.Items.Add('トレイを閉じる')
     $exitItem.add_Click({ [Windows.Forms.Application]::ExitThread() })
