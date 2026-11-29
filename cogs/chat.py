@@ -111,8 +111,6 @@ async def model_response(bot, **kwargs):
             save_status(bot.sessions.path.parent, status)
         raise
     save_status(bot.sessions.path.parent, "")
-    if getattr(response, "usage", None):
-        bot.record_usage(response.usage)
     return response
 
 

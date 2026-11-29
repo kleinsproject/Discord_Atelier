@@ -1,6 +1,5 @@
 """Local Windows settings and process controls for Discord Atelier."""
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -25,8 +24,7 @@ FIELDS = {
     "DISCORD_TOKEN": "Discord Bot トークン", "OPENAI_API_KEY": "OpenAI API キー",
     "DISCORD_USER_IDS": "利用者 ID（空欄で全員）", "BOT_NAME": "呼び名（任意）",
     "OPENAI_MODEL": "回答モデル", "DAILY_CALL_LIMIT": "1日の回答上限",
-    "AMBIENT_DAILY_LIMIT": "1日の返信判定上限", "BATTERY_MONTHLY_USD": "Discordの⚡表示用の目安額（ドル）",
-    "BATTERY_RENEWAL_DAY": "⚡表示をリセットする日（毎月）",
+    "AMBIENT_DAILY_LIMIT": "1日の返信判定上限",
 }
 
 
@@ -49,13 +47,9 @@ def validate(values, personality, rules):
         raise ValueError("サーバーを登録するか、個人チャットを有効にしてください。")
     if values["DISCORD_USER_IDS"]:
         ids(values["DISCORD_USER_IDS"])
-    for key, low, high in (("DAILY_CALL_LIMIT", 1, 1000), ("AMBIENT_DAILY_LIMIT", 0, 1000),
-                           ("BATTERY_RENEWAL_DAY", 1, 31)):
+    for key, low, high in (("DAILY_CALL_LIMIT", 1, 1000), ("AMBIENT_DAILY_LIMIT", 0, 1000)):
         if not values[key].isdecimal() or not low <= int(values[key]) <= high:
             raise ValueError(f"{FIELDS[key]}は {low}〜{high} の整数で指定してください。")
-    budget = float(values["BATTERY_MONTHLY_USD"])
-    if not math.isfinite(budget) or budget <= 0:
-        raise ValueError("⚡表示用の目安額には0より大きい金額を指定してください。")
     if len(personality.encode()) > 12000:
         raise ValueError("人格設定は12,000バイト以内で入力してください。")
     SharedFiles(ROOT, rules=rules)

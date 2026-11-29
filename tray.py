@@ -1,12 +1,9 @@
 """Windows notification icon and process controls."""
-import json
 import os
 import subprocess
 import sys
-from datetime import date
 from pathlib import Path
 
-from dotenv import dotenv_values
 from atelier.version import running_version
 
 ROOT = Path(__file__).resolve().parent
@@ -15,24 +12,6 @@ PYTHONW = ROOT / ".venv/Scripts/pythonw.exe"
 
 def start_tray():
     subprocess.Popen([PYTHONW, __file__, "--tray"], cwd=ROOT, creationflags=subprocess.CREATE_NO_WINDOW)
-
-
-def snapshot(running=None):
-    from atelier.key_status import key_notice
-    from atelier.sessions import Sessions, battery_cycle
-    from atelier.version import installed_version
-
-    env = dotenv_values(ROOT / ".env")
-    budget = float(env.get("BATTERY_MONTHLY_USD", "99"))
-    renewal = int(env.get("BATTERY_RENEWAL_DAY", "1"))
-    if budget <= 0 or not 1 <= renewal <= 31:
-        raise ValueError("Invalid budget settings")
-    cycle = battery_cycle(date.today(), renewal)
-    spent = Sessions(ROOT / "data/sessions.sqlite3").battery_spend(cycle)
-    supported = env.get("OPENAI_MODEL", "gpt-6-luna") == "gpt-6-luna"
-    return dict(budget=budget, spent=spent, percent=max(0, 100*(1-spent/budget)),
-                          key_notice=key_notice(ROOT / "data"), renewal=renewal, supported=supported,
-                          installed=installed_version(), running=running_version() if running is None else running)
 
 
 def status_lines(running):
@@ -137,5 +116,3 @@ def run_tray():
 if __name__ == "__main__":
     if "--tray" in sys.argv:
         run_tray()
-    else:
-        print(json.dumps(snapshot()))

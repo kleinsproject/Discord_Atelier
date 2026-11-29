@@ -1,15 +1,7 @@
 """Only delivered public bot turns are persisted, with a fixed per-channel window."""
 import json
 import sqlite3
-from calendar import monthrange
-from datetime import timedelta
 from contextlib import closing
-
-
-def battery_cycle(day, renewal):
-    if day.day < min(renewal, monthrange(day.year, day.month)[1]):
-        day = day.replace(day=1) - timedelta(days=1)
-    return day.strftime("%Y-%m")
 
 
 class Sessions:
@@ -19,17 +11,7 @@ class Sessions:
         with closing(sqlite3.connect(path)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS sessions (channel TEXT PRIMARY KEY, turns TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS sandbox_days (day TEXT PRIMARY KEY)")
-            db.execute("CREATE TABLE IF NOT EXISTS battery (cycle TEXT PRIMARY KEY, spent REAL NOT NULL)")
             db.commit()
-
-    def battery_spend(self, cycle, cost=0):
-        with closing(sqlite3.connect(self.path)) as db:
-            if cost:
-                db.execute("INSERT INTO battery VALUES (?, ?) ON CONFLICT(cycle) DO UPDATE SET spent=spent+excluded.spent",
-                           (cycle, cost))
-                db.commit()
-            row = db.execute("SELECT spent FROM battery WHERE cycle=?", (cycle,)).fetchone()
-            return row[0] if row else 0
 
     def claim_sandbox_day(self, day):
         with closing(sqlite3.connect(self.path)) as db:

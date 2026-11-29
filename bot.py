@@ -1,10 +1,7 @@
 """Discord entry point derived from hypixol's PixolBot and Cog lifecycle."""
 import asyncio
 import logging
-import math
 import os
-from datetime import date
-from time import monotonic
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -16,7 +13,7 @@ from openai import AsyncOpenAI
 from cogs.chat import ChatCog
 from atelier.core import Quota, ids, load_note, server_channels
 from atelier.key_status import check_key
-from atelier.sessions import Sessions, battery_cycle
+from atelier.sessions import Sessions
 from atelier.shared_files import SharedFiles
 from atelier.version import record_running_version
 
@@ -51,53 +48,13 @@ class PixolBot(commands.Bot):
         load_note(self.note)
         self.sessions = Sessions(HERE / "data" / "sessions.sqlite3")
         self.files_by_guild = {gid: SharedFiles(HERE, gid, allow_unbound=str(gid) == legacy) for gid in self.routes}
-        self.budget = float(os.getenv("BATTERY_MONTHLY_USD", "99"))
-        self.renewal = int(os.getenv("BATTERY_RENEWAL_DAY", "1"))
-        if not math.isfinite(self.budget) or self.budget <= 0 or not 1 <= self.renewal <= 31:
-            raise ValueError("バッテリーの月額と更新日を確認してください。")
-        self.presence_lock = asyncio.Lock()
-        self.last_battery = None
-        self.last_update = -float("inf")
 
     async def setup_hook(self):
         await check_key(self)
         await self.add_cog(ChatCog(self))
-        self.add_listener(self.on_sent_message, "on_message")
-
-    async def on_sent_message(self, msg):
-        if self.user and msg.author.id == self.user.id:
-            await self.update_battery()
-
-    def record_usage(self, usage):
-        if self.model != "gpt-6-luna":
-            return
-        details = usage.input_tokens_details
-        cached = getattr(details, "cached_tokens", 0) or 0
-        writes = getattr(details, "cache_write_tokens", 0) or 0
-        regular = max(0, usage.input_tokens - cached - writes)
-        cost = (regular * .10 + cached * .01 + writes * .125 + usage.output_tokens * .50) / 1_000_000
-        self.sessions.battery_spend(battery_cycle(date.today(), self.renewal), cost)
-
-    async def update_battery(self):
-        async with self.presence_lock:
-            def label():
-                if self.model != "gpt-6-luna":
-                    return "⚡ —%"
-                spent = self.sessions.battery_spend(battery_cycle(date.today(), self.renewal))
-                return f"⚡ {max(0, 100 * (1 - spent / self.budget)):.1f}%"
-            value = label()
-            if value == self.last_battery:
-                return
-            await asyncio.sleep(max(0, self.last_update + 5 - monotonic()))
-            value = label()
-            await self.change_presence(activity=discord.CustomActivity(value))
-            self.last_battery, self.last_update = value, monotonic()
-            logging.info("Battery presence sent: %s", value)
 
     async def on_ready(self):
         logging.info("Discord ready; message_content=%s members=%s", self.intents.message_content, self.intents.members)
-        self.last_battery = None
-        await self.update_battery()
 
     async def close(self):
         await self.ai.close()
