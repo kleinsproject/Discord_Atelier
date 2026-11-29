@@ -18,8 +18,8 @@ from atelier.shared_files import SharedFiles
 
 
 
-def decision_response(decision, note=""):
-    return NS(output_text=json.dumps(dict(decision=decision, note=note)), status="completed",
+def decision_response(decision, note="", reaction=""):
+    return NS(output_text=json.dumps(dict(decision=decision, note=note, reaction=reaction)), status="completed",
               incomplete_details=None, output=[])
 
 
@@ -256,6 +256,17 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("名前を考えよう", model.await_args.args[2])
             self.assertIn("現在のBot表示名: ゆら", model.await_args.args[2])
             self.assertEqual(self.bot.quota.used, 1)
+
+    async def test_ambient_reaction_only(self):
+        self.msg.mentions = []
+        self.msg.content = "やっとゲーム完成した！"
+        self.bot.ai.responses.create.return_value = decision_response("REACT", reaction="🎉")
+        await self.cog.on_message(self.msg)
+        self.bot.ai.responses.create.assert_awaited_once()
+        self.msg.add_reaction.assert_awaited_once_with("🎉")
+        self.msg.reply.assert_not_awaited()
+        self.msg.channel.typing.assert_not_called()
+        self.assertEqual(self.bot.quota.used, 0)
 
     async def test_restart_recovers_naming_exchange(self):
         last = post(95, "ゆらと呼んで")
