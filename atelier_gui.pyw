@@ -12,7 +12,8 @@ from tkinter import filedialog, messagebox, ttk
 
 from dotenv import dotenv_values, set_key
 
-from atelier.core import ids, server_channels
+from atelier.core import ids
+from atelier.servers import Server, channel_rows, discord_id, dump_servers, load_servers
 from atelier.key_status import key_notice
 from atelier.shared_files import SharedFiles
 from atelier.version import installed_version, running_version
@@ -42,7 +43,7 @@ def validate(values, personality, rules):
     for key in ("DISCORD_TOKEN", "OPENAI_API_KEY", "OPENAI_MODEL"):
         if not values[key]:
             raise ValueError(FIELDS[key] + "を入力してください。")
-    routes = server_channels(values["DISCORD_SERVER_CHANNELS"])
+    routes = load_servers(values)
     if not routes and values["DISCORD_DM_ENABLED"] != "1":
         raise ValueError("サーバーを登録するか、個人チャットを有効にしてください。")
     if values["DISCORD_USER_IDS"]:
@@ -92,12 +93,15 @@ class Settings:
                 row=row, column=1, sticky="ew")
         servers = ttk.Frame(tabs, padding=12)
         tabs.insert(1, servers, text="サーバー・DM")
-        ttk.Label(servers, text="1行につき サーバーID=チャンネルID,チャンネルID").pack(anchor="w")
-        self.servers = tk.Text(servers, height=8, width=55, wrap="none")
-        self.servers.pack(fill="x", pady=6)
         legacy = saved.get("DISCORD_GUILD_ID", "")
-        routes = saved.get("DISCORD_SERVER_CHANNELS", f"{legacy}={saved.get('DISCORD_CHANNEL_IDS', '')}" if legacy else "")
-        self.servers.insert("1.0", routes.replace(";", "\n"))
+        self.servers = load_servers(saved)
+        self.server_list = tk.Listbox(servers, exportselection=False)
+        self.server_list.pack(fill="both", expand=True)
+        self.refresh_servers()
+        toolbar = ttk.Frame(servers)
+        toolbar.pack(fill="x", pady=5)
+        for label, action in (("追加", "add"), ("編集", "edit"), ("登録を外す", "remove")):
+            ttk.Button(toolbar, text=label, command=lambda a=action: self.edit_server(a)).pack(side="left", padx=2)
         self.dm = tk.BooleanVar(value=values.get("DISCORD_DM_ENABLED", "1") == "1")
         ttk.Checkbutton(servers, text="個人チャットに返信する（利用者IDの設定を適用）", variable=self.dm).pack(anchor="w")
         self.personality = tk.Text(persona, wrap="word", height=12, width=50, undo=True)
@@ -137,6 +141,54 @@ class Settings:
         self.show_tray.pack(side="left", padx=2)
         self.refresh_timer = window.after(100, self.refresh)
 
+    def refresh_servers(self):
+        self.server_list.delete(0, "end")
+        for gid, server in self.servers.items():
+            self.server_list.insert("end", f"{server.label}  {gid}    読み書き {len(server.write)}件　読み取り {len(server.read)}件")
+
+    def edit_server(self, action):
+        selection = self.server_list.curselection()
+        if action != "add" and not selection:
+            return
+        old = None if action == "add" else list(self.servers)[selection[0]]
+        if action == "remove":
+            del self.servers[old]
+            self.refresh_servers()
+            return
+        server = self.servers.get(old, Server("", {}, {}))
+        dialog = tk.Toplevel(self.window)
+        dialog.title("サーバーの設定")
+        dialog.transient(self.window)
+        gid = tk.StringVar(value=str(old or ""))
+        label = tk.StringVar(value=server.label)
+        for title, var in (("サーバーID", gid), ("サーバーのラベル", label)):
+            ttk.Label(dialog, text=title).pack(anchor="w", padx=8)
+            ttk.Entry(dialog, textvariable=var).pack(fill="x", padx=8)
+        boxes = []
+        ttk.Label(dialog, text="1行に1チャンネル。IDの後に空白を入れてラベルを付けられます。").pack(padx=8, pady=6)
+        for title, channels in (("読み取り・書き込み可能", server.write), ("読み取りのみ", server.read)):
+            ttk.Label(dialog, text=title).pack(anchor="w", padx=8)
+            box = tk.Text(dialog, height=5, width=52, wrap="none")
+            box.pack(fill="both", expand=True, padx=8)
+            box.insert("1.0", "\n".join(f"{cid} {name}".rstrip() for cid, name in channels.items()))
+            boxes.append(box)
+
+        def accept():
+            try:
+                key = discord_id(gid.get().strip())
+                if key != old and key in self.servers:
+                    raise ValueError("このサーバーIDは登録済みです。")
+                updated = dict(self.servers)
+                updated.pop(old, None)
+                updated[key] = Server(label.get().strip(), *(channel_rows(box.get("1.0", "end")) for box in boxes))
+                self.servers = load_servers({"DISCORD_SERVER_CHANNELS": dump_servers(updated)})
+            except ValueError as exc:
+                return messagebox.showerror("登録できません", str(exc), parent=dialog)
+            self.refresh_servers()
+            dialog.destroy()
+        ttk.Button(dialog, text="反映", command=accept).pack(pady=8)
+        dialog.grab_set()
+
     def refresh_files(self):
         self.listing.delete(0, "end")
         for name, rule in self.rules.items():
@@ -167,7 +219,7 @@ class Settings:
             ("name", "登録名", old or ""), ("path", "フォルダー", rule.get("path", "")),
             ("description", "用途", rule.get("description", "")),
             ("keywords", "キーワード（カンマ区切り）", ", ".join(rule.get("keywords", []))),
-            ("guild_id", "対象サーバー ID", rule.get("guild_id", self.servers.get("1.0", "1.end").partition("=")[0].strip())))):
+            ("guild_id", "対象サーバー ID", rule.get("guild_id", str(next(iter(self.servers), "")))))):
             ttk.Label(dialog, text=label).grid(row=i, column=0, sticky="w", padx=6, pady=4)
             fields[key] = tk.StringVar(value=value)
             ttk.Entry(dialog, textvariable=fields[key], width=44).grid(row=i, column=1)
@@ -206,7 +258,7 @@ class Settings:
     def save(self):
         try:
             values = {k: v.get().strip() for k, v in self.fields.items()}
-            values["DISCORD_SERVER_CHANNELS"] = ";".join(self.servers.get("1.0", "end-1c").strip().splitlines())
+            values["DISCORD_SERVER_CHANNELS"] = dump_servers(self.servers)
             values["DISCORD_DM_ENABLED"] = "1" if self.dm.get() else "0"
             personality = self.personality.get("1.0", "end-1c")
             validate(values, personality, self.rules)
@@ -216,6 +268,9 @@ class Settings:
                 if (ROOT / ".env").exists():
                     shutil.copyfile(ROOT / ".env", env)
                 for key, value in values.items():
+                    if key == "DISCORD_SERVER_CHANNELS":
+                        # Keep literal dollar signs in labels through dotenv interpolation.
+                        value = value.replace("$", r"\u0024")
                     set_key(env, key, value)
                 (staged / "share.md").write_text(personality, encoding="utf8")
                 (staged / "file_access.json").write_text(json.dumps(self.rules, ensure_ascii=False, indent=2), encoding="utf8")

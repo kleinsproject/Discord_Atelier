@@ -11,7 +11,8 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 from cogs.chat import ChatCog
-from atelier.core import Quota, ids, load_note, server_channels
+from atelier.core import Quota, ids, load_note
+from atelier.servers import load_servers
 from atelier.key_status import check_key
 from atelier.sessions import Sessions
 from atelier.shared_files import SharedFiles
@@ -28,10 +29,8 @@ class PixolBot(commands.Bot):
                          allowed_mentions=discord.AllowedMentions.none())
         self.ai = AsyncOpenAI(timeout=45, max_retries=0)
         legacy = os.getenv("DISCORD_GUILD_ID", "").strip()
-        routes = os.getenv("DISCORD_SERVER_CHANNELS")
-        if routes is None:
-            routes = f"{legacy}={os.getenv('DISCORD_CHANNEL_IDS', '')}" if legacy else ""
-        self.routes = server_channels(routes)
+        self.servers = load_servers(os.environ)
+        self.routes = {gid: server.write for gid, server in self.servers.items()}
         self.dm_enabled = os.getenv("DISCORD_DM_ENABLED", "1") == "1"
         users = os.getenv("DISCORD_USER_IDS", "").strip()
         self.allowed_users = ids(users) if users else None

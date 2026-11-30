@@ -85,26 +85,46 @@ class SharedFiles:
         return [dict(name=name, description=r.description, keywords=r.keywords, sandbox=r.sandbox)
                 for name, r in self.roots.items() if r.read]
 
+    def read_guide(self, alias):
+        if not self.roots[alias].sandbox:
+            raise ValueError("作業場の設定を確認してください。")
+        path = self.document(f"{alias}/README.md")
+        if not self.existing(path, SEARCH_LIMIT):
+            raise ValueError("READMEを読み込めません。")
+        with path.open("rb") as stream:
+            return stream.read(2048).decode("utf-8-sig", errors="ignore")
+
+    def workshop_index(self, alias):
+        root = self.roots[alias]
+        if not root.sandbox:
+            raise ValueError("自主編集が許可されていません。")
+        guide = self.read_guide(alias)
+        folders = re.findall(r"(?:^|[\s(`])((?:[\w.-]+/)+)", guide)
+        pending = [""] + list(dict.fromkeys(f.rstrip("/") for f in folders))[:12]
+        seen, docs, directories = set(), [], []
+        while pending and len(seen) < 24 and len(docs) < 180:
+            folder = pending.pop(0)
+            if folder in seen:
+                continue
+            seen.add(folder)
+            name = f"{alias}/{folder}" if folder else alias
+            try:
+                listing = self.browse(name)
+            except (ValueError, OSError):
+                continue
+            directories.append(folder)
+            docs.extend(p[len(alias)+1:] for p in listing["documents"])
+            pending.extend((folder + "/" if folder else "") + d for d in listing["subfolders"])
+        return {"guide": guide, "documents": docs[:180], "directories": directories}
+
     def guides(self):
         guides = {}
-        for name, root in self.roots.items():
+        for alias, root in self.roots.items():
             if root.sandbox:
                 try:
-                    guide = self.read(f"{name}/README.md")[:1500]
-                    folders = list(dict.fromkeys(re.findall(r"(?:^|[\s(`])([\w-]+)/", guide)))[:5]
-                    entries = []
-                    for folder in folders:
-                        try:
-                            entries.extend(self.browse(f"{name}/{folder}")["documents"][:12])
-                        except (OSError, ValueError):
-                            continue
-                    guides[name] = guide + ("\n案内先にある資料:\n" + "\n".join(entries) if entries else "")
-                except (OSError, ValueError):
+                    guides[alias] = self.read_guide(alias)
+                except (ValueError, OSError):
                     continue
-                try:
-                    guides[name] += "\nサーバー案内（glossary/server.md）:\n" + self.read(f"{name}/glossary/server.md")[:1500]
-                except (OSError, ValueError):
-                    pass
         return guides
 
     def browse(self, folder):

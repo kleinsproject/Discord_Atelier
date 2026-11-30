@@ -3,7 +3,8 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = Split-Path -Parent $PSScriptRoot
 $files = @('Atelier.cmd','atelier_gui.pyw','bot.py','atelier/__init__.py','atelier/core.py','atelier/history.py','atelier/sessions.py','atelier/shared_files.py',
-    'cogs/__init__.py','cogs/chat.py','atelier/key_status.py','atelier/reactions.py','atelier/version.py','atelier/windows_icon.py','atelier/windows_instance.py','assets/atelier.ico','tray.py',
+    'cogs/__init__.py','cogs/chat.py','atelier/creative.py','atelier/servers.py','atelier/webpage.py','atelier/key_status.py','atelier/reactions.py','atelier/version.py','atelier/windows_icon.py','atelier/windows_instance.py','assets/atelier.ico','tray.py',
+    'prompts/server.md','prompts/ambient.md','prompts/workshop.md','prompts/dm.md','prompts/legacy.md',
     '.env.example','share.example.md','file_access.example.json','requirements.txt','README.md','install-startup.ps1')
 $build = Join-Path $root 'build'
 [void][IO.Directory]::CreateDirectory($build)

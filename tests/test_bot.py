@@ -13,8 +13,10 @@ from openai import APIStatusError
 import bot as entry
 from cogs.chat import ChatCog, generate
 from atelier.core import Quota
+from atelier.creative import revisit
 from atelier.history import History, source_for
 from atelier.sessions import Sessions
+from atelier.servers import Server, dump_servers, load_servers, resolve_channel
 from atelier.key_status import check_key, key_notice
 from atelier.shared_files import SharedFiles
 
@@ -57,10 +59,35 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                       intents=NS(members=False), sessions=Sessions(self.path / "state.db"), application=NS(flags=NS(gateway_message_content=True)),
                       note=self.path / "note", ai=NS(responses=NS(create=AsyncMock())), model="mock")
         self.bot.note.write_text("共有メモ", encoding="utf8")
+        self.msg.guild.text_channels = [self.source, self.other]
+        self.msg.guild.members = [me, self.msg.author]
+        self.bot.servers = {1: Server("仲間", {2: "居間"}, {4: "制作"})}
         self.bot.files_by_guild = {1: SharedFiles(self.path)}
         self.bot.application.team = None
         self.bot.application.owner = NS(id=3)
         self.cog = ChatCog(self.bot)
+
+    def test_server_settings_migration_and_resolution(self):
+        migrated = load_servers({"DISCORD_SERVER_CHANNELS": "1=2,4;8=90"})
+        self.assertEqual(migrated[1], Server("", {2: "", 4: ""}, {}))
+        migrated[1] = Server("仲間", {2: "居間"}, {4: "制作"})
+        self.assertEqual(load_servers({"DISCORD_SERVER_CHANNELS": dump_servers(migrated)}), migrated)
+        entries = migrated[1].directory(1, [self.source, self.other])["channels"]
+        self.assertIsNone(resolve_channel("企画", entries))
+        self.assertEqual(resolve_channel("制作", entries), "4")
+        self.assertEqual(resolve_channel("<#2>", entries), "2")
+
+    async def test_unregistered_history_and_read_only_posting(self):
+        self.bot.servers[1].read.clear()
+        self.msg.content = "<@55> <#4> の発言を教えて"
+        await self.cog.on_message(self.msg)
+        self.bot.ai.responses.create.assert_not_awaited()
+        self.other.history.assert_not_called()
+        self.bot.servers[1].read[4] = "制作"
+        self.msg.channel = self.other
+        await self.cog.on_message(self.msg)
+        self.other.send.assert_not_awaited()
+        self.bot.ai.responses.create.assert_not_awaited()
 
     async def test_real_client_setup(self):
         (self.path / "share.md").write_text("メモ", encoding="utf8")
@@ -122,6 +149,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_server_route_and_files_are_paired(self):
         self.bot.routes[8] = {90}
+        self.bot.servers[8] = Server("別サーバー", {90: ""}, {})
         self.bot.files_by_guild[8] = SharedFiles(self.path, 8, allow_unbound=False)
         self.msg.guild.id = 8
         await self.cog.on_message(self.msg)
@@ -138,15 +166,28 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
     async def test_model_selected_channel_replies_here(self):
         self.msg.guild.text_channels = [self.source, self.other]
         self.source.name, self.other.name = "雑談", "企画"
-        call = NS(type="function_call", name="search_history", arguments='{"channel":"企画"}', call_id="x")
+        call = NS(type="function_call", name="search_history", arguments='{"channel":"制作"}', call_id="x")
         self.bot.ai.responses.create.side_effect = [NS(output=[call]), NS(output=[], output_text="限定回答")]
         self.msg.content = "<@55> 企画の会話を探して"
         await self.cog.on_message(self.msg)
         self.msg.channel.send.assert_awaited_once_with("限定回答")
+        self.other.history.assert_called_once()
         self.msg.author.send.assert_not_awaited()
         self.assertEqual(len(self.bot.sessions.read(2)), 2)
 
     async def test_function_loop(self):
+        call = NS(type="function_call", name="search_history", arguments='{"query":"りんご"}', call_id="x")
+        self.source.get_partial_message.return_value.forward = AsyncMock()
+        self.bot.ai.responses.create.side_effect = [NS(output=[call]), NS(output=[], output_text="これだよ。\n[[転送:96]]")]
+        await self.cog.on_message(self.msg)
+        self.source.get_partial_message.assert_called_once_with(96)
+        self.source.get_partial_message.return_value.forward.assert_awaited_once_with(self.msg.channel)
+        self.msg.channel.send.assert_awaited_once_with("これだよ。")
+        h = History(self.source, self.msg, True)
+        self.assertEqual(await self.cog.forward_quote(self.msg, "確認中。[[転送:999]]", h), "確認中。")
+        self.source.get_partial_message.assert_called_once()
+
+    async def test_generation_uses_history_result(self):
         call = NS(type="function_call", name="search_history", arguments='{"query":"りんご"}', call_id="x")
         self.bot.ai.responses.create.side_effect = [NS(output=[call]), NS(output=[], output_text="回答")]
         h = History(self.source, self.msg, True)
@@ -226,14 +267,46 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("スレスパ2", self.bot.files_by_guild[1].catalog()[1]["keywords"])
         with self.assertRaises(ValueError):
             self.bot.files_by_guild[1].sandbox_note("作業場/製品/進捗.md", "完了", "開発中")
-        self.bot.is_ready = lambda: True
-        self.cog.last_activity -= 1000
-        self.bot.ai.responses.create.return_value = NS(output_text="小さな冒険の種", status="completed")
-        await self.cog.idle_note()
-        await self.cog.idle_note()
-        self.bot.ai.responses.create.assert_awaited_once()
-        saved, = root.glob("創作ノート-*.md")
-        self.assertEqual(saved.read_text(encoding="utf8"), "小さな冒険の種")
+        seed = "創作ノート-2026-11-28.md"
+        (root / seed).write_text("眠った時計", encoding="utf8")
+        (root / "雑記").mkdir()
+        (root / "README.md").write_text("物語は 雑記/ に。人物の呼び名は 雑記/呼称.md に。", encoding="utf8")
+        (root / "雑記/呼称.md").write_text("# 呼称", encoding="utf8")
+        files = self.bot.files_by_guild[1]
+        self.source.guild = self.msg.guild
+        self.source.overwrites = {}
+        write = AsyncMock(side_effect=[
+            {"action": "read", "files": [seed], "channel": "2", "topic": "時計"},
+            {"action": "search", "channel": "2", "topic": "時計", "files": [seed]},
+            {"action": "write", "mode": "create", "path": "雑記/朝.md", "text": "目覚めた時計"}])
+        await revisit(files, "作業場", 1, {"2": self.source}, self.bot.sessions, write)
+        self.assertEqual(write.await_count, 3)
+        self.assertEqual(write.await_args_list[2].args[0]["allowed_actions"], ["write", "next", "skip"])
+        first = write.await_args_list[0].args[0]
+        self.assertIn("雑記/呼称.md", first["README"])
+        self.assertNotIn("製品/進捗.md", first["files"])
+        self.assertIn("眠った時計", str(write.await_args_list[1].args[0]["results"]))
+        pages = write.await_args_list[2].args[0]["results"]
+        self.assertEqual([set(page) for page in pages], [{"documents"}, {"history"}])
+        self.assertEqual((root / "雑記/朝.md").read_text(encoding="utf8"), "目覚めた時計")
+        self.assertEqual((root / seed).read_text(encoding="utf8"), "眠った時計")
+        bookmark = AsyncMock(return_value={"action": "next", "content": "もっと前の時計の話"})
+        await revisit(files, "作業場", 1, {}, self.bot.sessions, bookmark)
+        bookmark.assert_awaited_once()
+        follow = AsyncMock(side_effect=[{"action":"search", "channel":"2", "topic":"時計"},
+                                        {"action":"skip"}])
+        await revisit(files, "作業場", 1, {"2": self.source}, self.bot.sessions, follow)
+        self.assertEqual(follow.await_args_list[0].args[0]["previous"]["next"], "もっと前の時計の話")
+        self.assertEqual(self.source.history.call_args.kwargs["before"].id, 96)
+        create = AsyncMock(return_value={"action": "write", "mode": "create", "path": "雑記/夜.md", "text": "夜"})
+        await revisit(files, "作業場", 1, {}, self.bot.sessions, create)
+        self.assertNotIn("next", create.await_args.args[0]["previous"])
+        self.assertEqual((root / "雑記/夜.md").read_text(encoding="utf8"), "夜")
+        reject = AsyncMock(side_effect=[{"action":"read","files":[seed]},
+                                        {"action":"write","mode":"append","path":"雑記/呼称.md",
+                                         "text":"未読資料への追記"}])
+        await revisit(files, "作業場", 1, {}, self.bot.sessions, reject)
+        self.assertEqual((root/"雑記/呼称.md").read_text(encoding="utf8"), "# 呼称")
 
     async def test_glossary_from_readme(self):
         root = self.path / "shared_files"
@@ -256,6 +329,59 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.bot.files_by_guild[1].sandbox_note(name, "ミナ：架空の整備士", append=True)
         self.assertEqual(self.bot.files_by_guild[1].read(name).splitlines(), ["リノ：架空の案内人", "ミナ：架空の整備士"])
 
+    async def test_idle_activity_uses_readme_and_excludes_private_history(self):
+        files = SharedFiles(self.path, rules={"机": dict(path="shared_files", read=True, edit=True, sandbox=True)})
+        root = self.path / "shared_files"
+        (root / "README.md").write_text("呼び名は名鑑.txtへ", encoding="utf8")
+        (root / "名鑑.txt").write_text("旧友", encoding="utf8")
+        self.bot.files_by_guild = {1: files}
+        self.bot.intents.message_content = True
+        self.msg.guild.text_channels = [self.source, self.other]
+        self.source.guild = self.other.guild = self.msg.guild
+        self.source.overwrites = {}
+        self.other.overwrites = {1: discord.PermissionOverwrite(view_channel=False)}
+        self.bot.routes[1].add(self.other.id)
+        self.bot.routes[1].discard(self.source.id)
+        self.bot.servers[1] = Server("仲間", {4: "制作"}, {2: "居間"})
+        self.bot.get_guild = lambda gid: self.msg.guild
+        self.bot.is_ready = lambda: True
+        self.cog.last_activity -= 1000
+        self.bot.ai.responses.create.side_effect = [
+            NS(status="completed", output_text=json.dumps({"action":"read", "files":["名鑑.txt"]})),
+            NS(status="completed", output_text=json.dumps({"action":"search", "channel":"#企画"})),
+            NS(status="completed", output_text=json.dumps({"action":"write", "mode":"append", "path":"名鑑.txt",
+                "text":"Aの話題はりんご。"}))]
+        await self.cog.idle_note()
+        await self.cog.idle_note()
+        calls = self.bot.ai.responses.create.await_args_list
+        self.assertEqual(len(calls), 3)
+        first = json.loads(calls[0].kwargs["input"])
+        self.assertEqual(first["response_format"], "JSON")
+        self.assertEqual(first["server"]["channels"], {"2": {"name":"企画", "label":"居間", "access":"読み取り"}})
+        self.assertIn("名鑑", first["README"])
+        self.assertEqual(files.read("机/名鑑.txt").splitlines(), ["旧友", "Aの話題はりんご。"])
+        self.other.history.assert_not_called()
+
+    async def test_read_site_list_then_wikipedia(self):
+        root = self.path / "shared_files"
+        files = SharedFiles(self.path, rules={"机": dict(path="shared_files", read=True, edit=True, sandbox=True)})
+        self.bot.files_by_guild[1] = files
+        (root / "README.md").write_text("サイトは websites.md にある。" + "あ"*900, encoding="utf8")
+        template = "https://ja.wikipedia.org/wiki/{term}"
+        (root / "websites.md").write_text(template, encoding="utf8")
+        self.msg.content = "俳句について調べて"
+        def request(name, args):
+            return NS(output=[NS(type="function_call", name=name, arguments=json.dumps(args), call_id=name)])
+        self.bot.ai.responses.create.side_effect = [
+            request("read_document", {"name":"机/websites.md"}),
+            request("read_webpage", {"url":template, "term":"俳句"}), NS(output=[], output_text="回答")]
+        with patch("cogs.chat.read_page", new_callable=AsyncMock, return_value={"text":"本文"}) as fetch:
+            await generate(self.bot, [], self.msg.content, History(self.source,self.msg,True))
+            self.assertEqual(fetch.await_args.args[0].path, "/wiki/俳句")
+        self.assertLessEqual(len(files.guides()["机"].encode()), 2048)
+        for call in self.bot.ai.responses.create.await_args_list:
+            self.assertIn("現在日時", call.kwargs["instructions"])
+
     def test_server_notes_scoped_to_guild(self):
         root = self.path / "shared_files"
         (root / "glossary").mkdir()
@@ -264,7 +390,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         (self.path / "file_access.json").write_text(json.dumps({
             "Atelier": dict(path="shared_files", read=True, edit=True, sandbox=True, guild_id="1")
         }), encoding="utf8")
-        self.assertIn("このサーバーの紹介", SharedFiles(self.path, 1).guides()["Atelier"])
+        self.assertEqual(SharedFiles(self.path, 1).guides()["Atelier"], "glossary/")
         for guild in (None, 2):
             files = SharedFiles(self.path, guild)
             self.assertFalse(files.guides())
@@ -279,13 +405,17 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         (root / "glossary").mkdir()
         people = root / "glossary" / "people.md"
         people.touch()
+        (root / "README.md").write_text("呼び名は glossary/people.md に記録", encoding="utf8")
         (self.path / "file_access.json").write_text(json.dumps({
             "Atelier": dict(path="shared_files", read=True, edit=True, sandbox=True)
         }), encoding="utf8")
         self.bot.files_by_guild = {1: SharedFiles(self.path)}
         self.msg.mentions = []
         self.msg.content = "私はドット絵担当だよ"
-        self.bot.ai.responses.create.return_value = decision_response("SKIP", "A：ドット絵担当")
+        self.source.guild = self.msg.guild
+        result = decision_response("SKIP", "A：ドット絵担当")
+        result.output_text = json.dumps(dict(json.loads(result.output_text), target="Atelier/glossary/people.md"))
+        self.bot.ai.responses.create.return_value = result
         await self.cog.on_message(self.msg)
         self.assertEqual(people.read_text(encoding="utf8").strip(), "A：ドット絵担当")
         self.bot.ai.responses.create.return_value = decision_response("SKIP", "A：別の担当")

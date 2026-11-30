@@ -4,6 +4,7 @@ import re
 from datetime import date, datetime, timezone
 
 import discord
+from atelier.servers import resolve_channel
 
 
 def function(name, description, properties):
@@ -18,7 +19,7 @@ def string(description):
 TOOLS = [
     function("search_history", "質問より前の投稿を新しい順に最大50件調べる。空のqueryは最近の会話。"
              "同じ質問で続けて探すには次ページのbeforeを使用。",
-             dict(channel=string("省略時は対象チャンネル。ユーザーが名指しした同じサーバーのテキストチャンネル名かID。"),
+             dict(channel=string("サーバー情報から選んだチャンネルID。省略時は現在の参照先。"),
                   query=string("本文の部分一致。空欄可"), before=string("投稿IDまたはUTCの日付 YYYY-MM-DD"),
                   mine=dict(type="boolean", description="依頼者本人の投稿に限定"))),
     function("read_context", "検索で見つけた投稿の前後を読む。",
@@ -66,12 +67,14 @@ def shareable(source, msg):
 
 
 class History:
-    def __init__(self, source, message, enabled):
+    def __init__(self, source, message, enabled, directory=None):
         self.source = source
         self.initial = source
         self.message = message
         self.enabled = enabled
+        self.directory = directory
         self.links = {}
+        self.reply_targets = set()
         self.scanned = 0
         self.remaining = 6000
 
@@ -87,20 +90,26 @@ class History:
             if not isinstance(args, dict):
                 raise ValueError
             requested = args.get("channel", "").strip().strip("<#>")
-            if requested and requested not in (self.source.name, str(self.source.id)):
+            if requested:
+                entries = self.directory["channels"] if self.directory else {str(self.source.id): dict(name=self.source.name, label="")}
+                requested = resolve_channel(requested, entries)
+                if requested is None:
+                    return {"error": "サーバー情報にあるチャンネルIDを指定してください。"}
+            if requested and requested != str(self.source.id):
                 if self.source.id != self.message.channel.id or self.initial.id != self.message.channel.id:
                     return {"error": "別チャンネルの参照は1依頼につき1か所です。"}
                 channels = [c for c in self.message.guild.text_channels
-                            if requested in (str(c.id), c.name) and readable(c, self.message)]
+                            if requested == str(c.id) and readable(c, self.message)]
                 if len(channels) != 1:
                     return {"error": "参照先を特定できません。チャンネルをメンションして指定してください。"}
                 if not shareable(channels[0], self.message):
                     return {"error": "このチャンネル全員への公開を確認できません。参照先で直接質問してください。"}
                 self.source = channels[0]
                 self.links.clear()
+                self.reply_targets.clear()
             if name == "read_context":
                 post_id = int(args["message_id"])
-                if str(post_id) not in self.links:
+                if str(post_id) not in self.links and str(post_id) not in self.reply_targets:
                     raise ValueError
                 iterator = self.source.history(limit=min(9, 150-self.scanned),
                                                around=discord.Object(post_id))
@@ -131,14 +140,20 @@ class History:
                 scanned += 1
                 oldest = min(oldest or post.id, post.id)
                 if (post.id >= self.message.id or post.webhook_id or not post.content
+                        or (name == "search_history" and args.get("author_id") and str(post.author.id) != args["author_id"])
                         or (mine and post.author.id != self.message.author.id)
                         or query not in post.content.casefold()):
                     continue
                 text = post.content[:min(1500, self.remaining)]
                 self.remaining -= len(text)
                 self.links[str(post.id)] = post.jump_url
-                rows.append(dict(id=str(post.id), author=post.author.display_name,
-                                 date=post.created_at.isoformat(), text=text, url=post.jump_url))
+                row = dict(id=str(post.id), author=post.author.display_name, author_id=str(post.author.id),
+                           date=post.created_at.isoformat(), text=text, url=post.jump_url)
+                ref = getattr(post, "reference", None)
+                if ref and ref.channel_id == self.source.id and ref.message_id:
+                    row["reply_to"] = str(ref.message_id)
+                    self.reply_targets.add(row["reply_to"])
+                rows.append(row)
                 if len(rows) >= 10 or self.remaining == 0:
                     break
             return dict(scanned=scanned, before=str(oldest) if oldest else None, messages=rows)
