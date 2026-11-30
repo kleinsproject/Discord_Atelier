@@ -73,7 +73,8 @@ async def run():
 
 
 def main():
-    load_dotenv(HERE / ".env")
+    # A long-running tray may still carry settings from before the last edit.
+    load_dotenv(HERE / ".env", override=True)
     data = HERE / "data"
     data.mkdir(exist_ok=True)
     # Windows releases the file lock on process exit, including a crash.
