@@ -362,6 +362,37 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(files.read("机/名鑑.txt").splitlines(), ["旧友", "Aの話題はりんご。"])
         self.other.history.assert_not_called()
 
+    def test_named_url_template(self):
+        from atelier.webpage import expand_url
+        template = "https://example.org/{author}/page/{page}/?by={author}"
+        url = expand_url(template, {"author": "a&b", "page": "2"})
+        self.assertEqual(url.path, "/a&b/page/2/")
+        self.assertEqual(dict(url.query), {"by": "a&b"})
+        for invalid in ({"author":"a"}, {"author":"a","page":".."}, {"author":"a","page":"2","extra":"x"}):
+            with self.assertRaises(ValueError):
+                expand_url(template, invalid)
+        with self.assertRaises(ValueError):
+            expand_url("https://{host}.example.org/", {"host":"x"})
+
+    async def test_follow_only_a_listed_article_once(self):
+        from atelier.webpage import PageText
+        from yarl import URL
+        index = "https://example.org/archive/"
+        article = "https://example.org/post/"
+        parser = PageText(URL(index))
+        parser.feed('<aside><a href="/old/">古い記事</a></aside><a href="../post/"><b>新着</b>記事</a>')
+        self.assertEqual(parser.links, {article: "新着記事"})
+        def visit(url, **options):
+            return NS(output=[NS(type="function_call", name="read_webpage", arguments=json.dumps({"url":url, **options}), call_id=url)])
+        self.msg.content = index
+        self.bot.ai.responses.create.side_effect = [
+            visit(index, include_links=True), visit("https://example.org/unlisted"), visit(article), visit(index), NS(output=[], output_text="感想")]
+        with patch("cogs.chat.read_page", new_callable=AsyncMock, side_effect=[
+                {"text":"一覧", "links":parser.links}, {"text":"記事本文"}]) as fetch:
+            await generate(self.bot, [], self.msg.content, History(self.source,self.msg,True))
+            self.assertEqual([str(call.args[0]) for call in fetch.await_args_list], [index, article])
+            self.assertEqual([call.kwargs["include_links"] for call in fetch.await_args_list], [True, False])
+
     async def test_read_site_list_then_wikipedia(self):
         root = self.path / "shared_files"
         files = SharedFiles(self.path, rules={"机": dict(path="shared_files", read=True, edit=True, sandbox=True)})
@@ -374,7 +405,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             return NS(output=[NS(type="function_call", name=name, arguments=json.dumps(args), call_id=name)])
         self.bot.ai.responses.create.side_effect = [
             request("read_document", {"name":"机/websites.md"}),
-            request("read_webpage", {"url":template, "term":"俳句"}), NS(output=[], output_text="回答")]
+            request("read_webpage", {"url":template, "values":{"term":"俳句"}}), NS(output=[], output_text="回答")]
         with patch("cogs.chat.read_page", new_callable=AsyncMock, return_value={"text":"本文"}) as fetch:
             await generate(self.bot, [], self.msg.content, History(self.source,self.msg,True))
             self.assertEqual(fetch.await_args.args[0].path, "/wiki/俳句")

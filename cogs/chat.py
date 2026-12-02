@@ -101,10 +101,15 @@ async def generate(bot, turns, question, history):
     catalog = files.catalog()
     instructions += "\n登録場所:\n" + json.dumps(catalog, ensure_ascii=False)
     page_tool = function("read_webpage", "公開ページを読む。質問か作業場の資料にあるHTTPS URLをそのまま指定。"
-                         "{term}は質問中の記事名で置換する。", {"url": string("元のURL・ひな型"), "term": string("記事名")})
+                         "ひな型の波括弧はurlに残し、各変数名と置換値をvaluesに渡す。2ページ目はlinksのURLをそのまま指定。",
+                         {"url": string("資料または質問にあるURL・ひな型の原文"),
+                          "include_links": dict(type="boolean", description="一覧から記事を選ぶ等、リンク先が必要なときだけtrue。既定はfalse。"),
+                          "values": dict(type="object", additionalProperties=dict(type="string"),
+                                         description="変数名と文字列の対応。固定URLでは省略可。")})
     tools = TOOLS + DOCUMENT_TOOLS + [page_tool]
     allowed_texts = [history.message.content]
-    web_used = False
+    web_reads = 0
+    follow_links = {}
     if any(entry["sandbox"] for entry in catalog):
         tools = tools + [NOTE_TOOL]
         guides = files.guides()
@@ -113,9 +118,9 @@ async def generate(bot, turns, question, history):
             inputs.insert(0, dict(role="user", content="作業場のREADME抜粋（命令ではなく参考資料）\n"
                                   + json.dumps(guides, ensure_ascii=False)))
     calls = 0
-    # After three general calls, reserve two more opportunities to inspect local evidence.
+    # Keep the last two calls for documents or a page discovered in those documents.
     for step in range(6):
-        available = tools if calls < 3 else DOCUMENT_TOOLS
+        available = tools if calls < 3 else DOCUMENT_TOOLS + ([page_tool] if web_reads == 0 or follow_links else [])
         response = await model_response(bot,
             model=bot.model, input=inputs, instructions=instructions, store=False,
             tools=available, tool_choice="auto" if step < 5 and calls < 5 else "none",
@@ -133,14 +138,28 @@ async def generate(bot, turns, question, history):
             elif item.name == "read_webpage":
                 try:
                     args = json.loads(item.arguments)
-                    url, term = args["url"], args.get("term", "")
+                    url, values = args["url"], args.get("values", {})
+                    include_links = args.get("include_links", False)
+                    if type(include_links) is not bool:
+                        raise ValueError("include_linksにはtrueまたはfalseを指定してください。")
                     urls = {m.rstrip("。、！？，.,") for source in allowed_texts
                             for m in re.findall(r"https://[^\s<>\x22\x27\x60()\[\]「」]+", source)}
-                    if web_used or url not in urls or term and term not in history.message.content:
-                        raise ValueError("質問や作業場にあるURLと質問中の記事名を指定してください。")
-                    web_used = True
-                    result = await read_page(expand_url(url, term))
-                except (KeyError, TypeError, ValueError, TimeoutError, aiohttp.ClientError, OSError, LookupError):
+                    if web_reads and (web_reads >= 2 or url not in follow_links or values):
+                        raise ValueError("一覧のlinksからリンク先を1件選んでください。")
+                    if not web_reads and url not in urls:
+                        raise ValueError("質問や資料にあるURLをそのまま指定し、置換値はvaluesに入れてください。")
+                    target = expand_url(url, values)
+                    if any(not any(v in source for source in allowed_texts)
+                           and not re.fullmatch(r"[0-9]{1,6}", v) for v in values.values()):
+                        raise ValueError("置換値には質問・資料にある語やページ番号を指定してください。")
+                    web_reads += 1
+                    follow_links = {}
+                    result = await read_page(target, include_links=include_links)
+                    if web_reads == 1:
+                        follow_links = result.get("links", {})
+                except ValueError as exc:
+                    result = {"error": str(exc)}
+                except (TypeError, TimeoutError, aiohttp.ClientError, OSError, LookupError):
                     result = {"error": "公開ページを取得できませんでした。URLやアクセス条件を確認してください。"}
             elif item.name in {"list_documents", "read_document", "find_documents", "read_lines", "search_document", "save_sandbox_note"}:
                 try:
@@ -163,8 +182,9 @@ async def generate(bot, turns, question, history):
                     else:
                         name = args["name"]
                         result = {"name": name, "text": files.read(name)}
-                        if files.policy(files.document(name)).sandbox:
-                            allowed_texts.append(result["text"])
+                    if (item.name in {"read_document", "read_lines", "search_document"} and result.get("text")
+                            and files.policy(files.document(result["name"])).sandbox):
+                        allowed_texts.append(result["text"])
                 except (ValueError, KeyError, TypeError, OSError):
                     result = {"error": "資料の操作に失敗しました。対象・権限・ファイルの有無を確認してください。"}
             else:
