@@ -17,6 +17,7 @@ from atelier.history import History, TOOLS, function, string, readable, shareabl
 from atelier.reactions import split_leading_emojis
 from atelier.key_status import key_failure, save_status
 from atelier.webpage import expand_url, read_page
+from atelier.shared_urls import shared_pages, attachment_inputs
 
 log = logging.getLogger("atelier.chat")
 DOCUMENT_TOOLS = [
@@ -91,7 +92,8 @@ async def model_response(bot, **kwargs):
 
 
 async def generate(bot, turns, question, history):
-    inputs = [*turns, dict(role="user", content=question)]
+    shared = await shared_pages(history.message.content, keep_links=True)
+    inputs = [*turns, *attachment_inputs(shared), dict(role="user", content=question)]
     files = bot.files_by_guild.get(getattr(history.message.guild, "id", None))
     if files is None:
         raise ValueError("このサーバーの資料はこの場では参照できません。")
@@ -108,7 +110,7 @@ async def generate(bot, turns, question, history):
                                          description="変数名と文字列の対応。固定URLでは省略可。")})
     tools = TOOLS + DOCUMENT_TOOLS + [page_tool]
     allowed_texts = [history.message.content]
-    web_reads = 0
+    web_reads = len(shared)
     follow_links = {}
     if any(entry["sandbox"] for entry in catalog):
         tools = tools + [NOTE_TOOL]
@@ -120,7 +122,7 @@ async def generate(bot, turns, question, history):
     calls = 0
     # Keep the last two calls for documents or a page discovered in those documents.
     for step in range(6):
-        available = tools if calls < 3 else DOCUMENT_TOOLS + ([page_tool] if web_reads == 0 or follow_links else [])
+        available = tools if calls < 3 else DOCUMENT_TOOLS + ([page_tool] if shared or web_reads == 0 or follow_links else [])
         response = await model_response(bot,
             model=bot.model, input=inputs, instructions=instructions, store=False,
             tools=available, tool_choice="auto" if step < 5 and calls < 5 else "none",
@@ -142,6 +144,21 @@ async def generate(bot, turns, question, history):
                     include_links = args.get("include_links", False)
                     if type(include_links) is not bool:
                         raise ValueError("include_linksにはtrueまたはfalseを指定してください。")
+                    if url in shared and not values:
+                        page = shared[url]
+                        result = {"url": page["url"]}
+                        if "error" in page:
+                            result["error"] = page["error"]
+                        elif include_links:
+                            links = page.get("links", {})
+                            follow_links.update(links)
+                            result["links"] = links
+                        else:
+                            result["notice"] = "本文は共有URLの取得結果にあります。"
+                        calls += 1
+                        inputs.append(dict(type="function_call_output", call_id=item.call_id,
+                                           output=json.dumps(result, ensure_ascii=False)))
+                        continue
                     urls = {m.rstrip("。、！？，.,") for source in allowed_texts
                             for m in re.findall(r"https://[^\s<>\x22\x27\x60()\[\]「」]+", source)}
                     if web_reads and (web_reads >= 2 or url not in follow_links or values):
@@ -383,7 +400,7 @@ class ChatCog(commands.Cog):
                 response = await asyncio.wait_for(model_response(
                     bot, model=bot.model, store=False, max_output_tokens=1100,
                     instructions=load_prompt("dm") + "\n" + load_note(bot.note),
-                    input=[*turns, dict(role="user", content=text)]), timeout=90)
+                    input=[*turns, *attachment_inputs(await shared_pages(text)), dict(role="user", content=text)]), timeout=90)
                 check_response(response)
                 answer = response.output_text.strip()
                 if not answer:

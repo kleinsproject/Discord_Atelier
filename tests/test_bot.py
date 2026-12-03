@@ -387,11 +387,13 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.msg.content = index
         self.bot.ai.responses.create.side_effect = [
             visit(index, include_links=True), visit("https://example.org/unlisted"), visit(article), visit(index), NS(output=[], output_text="感想")]
-        with patch("cogs.chat.read_page", new_callable=AsyncMock, side_effect=[
-                {"text":"一覧", "links":parser.links}, {"text":"記事本文"}]) as fetch:
+        with patch("atelier.shared_urls.read_page", new_callable=AsyncMock, return_value={
+                "url":index, "text":"一覧", "links":parser.links}) as preload, patch(
+                "cogs.chat.read_page", new_callable=AsyncMock, return_value={"url":article,"text":"記事本文"}) as fetch:
             await generate(self.bot, [], self.msg.content, History(self.source,self.msg,True))
-            self.assertEqual([str(call.args[0]) for call in fetch.await_args_list], [index, article])
-            self.assertEqual([call.kwargs["include_links"] for call in fetch.await_args_list], [True, False])
+            preload.assert_awaited_once()
+            self.assertEqual([str(call.args[0]) for call in fetch.await_args_list], [article])
+            self.assertFalse(fetch.await_args.kwargs["include_links"])
 
     async def test_read_site_list_then_wikipedia(self):
         root = self.path / "shared_files"
