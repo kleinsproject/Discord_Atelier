@@ -21,7 +21,7 @@ from atelier.shared_files import SharedFiles
 from atelier.version import RELEASES, check_release, installed_version, running_version, zip_version
 from atelier.updater import prepare, update_lock
 from tray import start_tray
-from atelier.windows_instance import tray_visible
+from atelier.windows_instance import preview_provider, tray_visible
 
 ROOT = Path(__file__).resolve().parent
 FIELDS = {
@@ -123,6 +123,8 @@ class Settings:
         def select_provider(event=None):
             ident = list(PROVIDERS)[selector.current()]
             self.fields["AI_PROVIDER"].set(ident)
+            if event is not None:
+                preview_provider(int(window.wm_frame(), 16), ident)
             for panel in panels.values():
                 panel.grid_remove()
             panels[ident].grid(row=row + 1, column=0, columnspan=2, sticky="ew")
@@ -363,6 +365,7 @@ class Settings:
                     os.replace(staged / filename, ROOT / filename)
             self.status.config(text="設定を保存しました。接続・フォルダーの変更は再起動で反映します。")
             self.saved_form = self.form_state()
+            preview_provider(int(self.window.wm_frame(), 16))
             return True
         except (OSError, ValueError) as exc:
             messagebox.showerror("設定を保存できません", str(exc))
@@ -424,6 +427,7 @@ class Settings:
         self.refresh_timer = self.window.after(delay, self.poll_versions)
 
     def close(self):
+        preview_provider(int(self.window.wm_frame(), 16))
         if self.refresh_timer is not None:
             self.window.after_cancel(self.refresh_timer)
         self.reader.shutdown(wait=False, cancel_futures=True)

@@ -18,6 +18,8 @@ PROPERTY = INSTANCE + ".Settings"
 user = ctypes.windll.user32
 user.GetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
 user.GetPropW.restype = wintypes.HANDLE
+user.RemovePropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+user.RemovePropW.restype = wintypes.HANDLE
 user.SetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.HANDLE]
 user.GetLastActivePopup.argtypes = [wintypes.HWND]
 user.GetLastActivePopup.restype = wintypes.HWND
@@ -44,6 +46,28 @@ def claim(role):
 def mark_settings(hwnd):
     if not user.SetPropW(hwnd, PROPERTY, 1):
         raise ctypes.WinError()
+
+
+def preview_provider(hwnd, provider=None):
+    from atelier.providers import PROVIDERS
+    for ident in PROVIDERS:
+        name = PROPERTY + ".Provider." + ident
+        if ident == provider:
+            if not user.SetPropW(hwnd, name, 1):
+                raise ctypes.WinError()
+        elif user.GetPropW(hwnd, name):
+            user.RemovePropW(hwnd, name)
+
+
+def selected_provider():
+    from atelier.providers import PROVIDERS
+    selected = []
+    def collect(hwnd, _):
+        if user.GetPropW(hwnd, PROPERTY):
+            selected.extend(ident for ident in PROVIDERS if user.GetPropW(hwnd, PROPERTY + ".Provider." + ident))
+        return True
+    win32gui.EnumWindows(collect, None)
+    return next(iter(selected), None)
 
 
 def activate_settings():
