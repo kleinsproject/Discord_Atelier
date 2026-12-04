@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ from atelier.servers import Server, channel_rows, discord_id, dump_servers, load
 from atelier.key_status import key_notice
 from atelier.shared_files import SharedFiles
 from atelier.version import RELEASES, check_release, installed_version, running_version, zip_version
+from atelier.updater import prepare, update_lock
 from tray import start_tray
 from atelier.windows_instance import tray_visible
 
@@ -145,6 +147,53 @@ class Settings:
         self.show_tray = ttk.Button(foot, text="トレイに表示", command=start_tray)
         self.show_tray.pack(side="left", padx=2)
         self.refresh_timer = window.after(100, self.refresh)
+        self.saved_form = self.form_state()
+
+    def form_state(self):
+        return (tuple(v.get() for v in self.fields.values()), self.personality.get("1.0", "end-1c"),
+                dump_servers(self.servers), self.dm.get(), json.dumps(self.rules, sort_keys=True))
+
+    def install_release(self, tag):
+        if self.form_state() != self.saved_form:
+            messagebox.showinfo("更新の前に", "編集中の設定を保存してから更新してください。", parent=self.window)
+            return
+        dialog = tk.Toplevel(self.window)
+        dialog.title("Discord Atelier の更新")
+        dialog.transient(self.window)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: None)
+        dialog.grab_set()
+        ttk.Label(dialog, text="配布ファイルと必要なパッケージを準備しています…", padding=16).pack()
+        self.window.protocol("WM_DELETE_WINDOW", lambda: None)
+        task = self.reader.submit(prepare, ROOT, tag)
+
+        def ready():
+            if not task.done():
+                dialog.after(200, ready)
+                return
+            stage = None
+            try:
+                import win32con
+                import win32gui
+                from atelier.windows_instance import tray_process
+                stage = task.result()
+                hwnd, pid = tray_process()
+                command = [sys._base_executable, "-I", str(stage / "apply.py"), str(os.getpid())]
+                if pid:
+                    command.append(str(pid))
+                subprocess.Popen(command, cwd=ROOT, creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception as exc:
+                if stage:
+                    shutil.rmtree(stage, ignore_errors=True)
+                dialog.destroy()
+                self.window.protocol("WM_DELETE_WINDOW", self.close)
+                messagebox.showerror("更新できません", str(exc), parent=self.window)
+                return
+            try:
+                if hwnd and win32gui.IsWindow(hwnd):
+                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+            finally:
+                self.close()
+        dialog.after(100, ready)
 
     def refresh_servers(self):
         self.server_list.delete(0, "end")
@@ -282,6 +331,7 @@ class Settings:
                 for filename in ("share.md", "file_access.json", ".env"):
                     os.replace(staged / filename, ROOT / filename)
             self.status.config(text="設定を保存しました。接続・フォルダーの変更は再起動で反映します。")
+            self.saved_form = self.form_state()
             return True
         except (OSError, ValueError) as exc:
             messagebox.showerror("設定を保存できません", str(exc))
@@ -313,9 +363,11 @@ class Settings:
             newer = self.update_check.result()
             self.update_check = None
             if newer or newer is None:
-                label = "新しいバージョンを開く" if newer else "更新を確認できませんでした（リリース一覧を開く）"
-                url = RELEASES + "/tag/" + newer if newer else RELEASES
-                self.release_button.configure(text=label, command=lambda: os.startfile(url))
+                if newer:
+                    self.release_button.configure(text=f"{newer} に更新", command=lambda: self.install_release(newer))
+                else:
+                    self.release_button.configure(text="更新を確認できませんでした（リリース一覧を開く）",
+                                                  command=lambda: os.startfile(RELEASES))
                 self.release_button.pack(before=self.status, anchor="w", pady=(0, 6))
         if not self.release and self.pending_version is None:
             self.pending_version = self.reader.submit(installed_version)
@@ -350,6 +402,11 @@ class Settings:
 if __name__ == "__main__":
     from atelier.windows_icon import init_process, setup_window
     from atelier.windows_instance import claim_settings, mark_settings
+    if zip_version(ROOT):
+        lock = update_lock(ROOT)
+        if lock is None:
+            raise SystemExit
+        lock.close()
     start_tray()
     settings_instance = claim_settings()
     if settings_instance is None:

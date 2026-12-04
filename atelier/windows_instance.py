@@ -27,6 +27,12 @@ def tray_visible():
     return bool(win32gui.FindWindow(INSTANCE + ".Tray", None))
 
 
+def tray_process():
+    import win32process
+    hwnd = win32gui.FindWindow(INSTANCE + ".Tray", None)
+    return (hwnd, win32process.GetWindowThreadProcessId(hwnd)[1]) if hwnd else (0, 0)
+
+
 def claim(role):
     handle = win32event.CreateMutex(None, False, "Local\\" + INSTANCE + "." + role)
     if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:

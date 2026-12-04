@@ -27,21 +27,25 @@ def zip_version(root=ROOT):
         return None
 
 
+def release_info(suffix):
+    endpoint = f"repos/{REPO}/releases/{suffix}"
+    try:
+        request = Request("https://api.github.com/" + endpoint, headers={"User-Agent": "Discord-Atelier"})
+        with urlopen(request, timeout=8) as response:
+            return json.load(response)
+    except HTTPError as exc:
+        gh = shutil.which("gh.exe") if exc.code in (403, 404) else None
+        if not gh:
+            raise
+        return json.loads(subprocess.check_output(
+            [gh, "api", "--hostname", "github.com", endpoint], timeout=10, stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+
+
 def check_release(current):
     """Return a newer stable tag, '' when current, or None when unavailable."""
-    endpoint = f"repos/{REPO}/releases/latest"
     try:
-        try:
-            request = Request("https://api.github.com/" + endpoint, headers={"User-Agent": "Discord-Atelier"})
-            with urlopen(request, timeout=5) as response:
-                release = json.load(response)
-        except HTTPError as exc:
-            gh = shutil.which("gh.exe") if exc.code in (403, 404) else None
-            if not gh:
-                return None
-            release = json.loads(subprocess.check_output(
-                [gh, "api", "--hostname", "github.com", endpoint], timeout=6, stdin=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+        release = release_info("latest")
         tag = release["tag_name"]
         if release.get("draft") or release.get("prerelease") or not re.fullmatch("v" + VERSION, tag):
             return None
