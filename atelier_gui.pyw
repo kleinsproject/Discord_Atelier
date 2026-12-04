@@ -16,6 +16,7 @@ from dotenv import dotenv_values, set_key
 from atelier.core import ids
 from atelier.servers import Server, channel_rows, discord_id, dump_servers, load_servers
 from atelier.key_status import key_notice
+from atelier.providers import PROVIDERS, settings
 from atelier.shared_files import SharedFiles
 from atelier.version import RELEASES, check_release, installed_version, running_version, zip_version
 from atelier.updater import prepare, update_lock
@@ -24,9 +25,9 @@ from atelier.windows_instance import tray_visible
 
 ROOT = Path(__file__).resolve().parent
 FIELDS = {
-    "DISCORD_TOKEN": "Discord Bot トークン", "OPENAI_API_KEY": "OpenAI API キー",
+    "DISCORD_TOKEN": "Discord Bot トークン",
     "DISCORD_USER_IDS": "利用者 ID（空欄で全員）", "BOT_NAME": "呼び名（任意）",
-    "OPENAI_MODEL": "回答モデル", "DAILY_CALL_LIMIT": "1日の回答上限",
+    "DAILY_CALL_LIMIT": "1日の回答上限",
     "AMBIENT_DAILY_LIMIT": "1日の返信判定上限",
 }
 
@@ -42,9 +43,9 @@ def control(action):
 
 
 def validate(values, personality, rules):
-    for key in ("DISCORD_TOKEN", "OPENAI_API_KEY", "OPENAI_MODEL"):
-        if not values[key]:
-            raise ValueError(FIELDS[key] + "を入力してください。")
+    if not values["DISCORD_TOKEN"]:
+        raise ValueError("Discord Bot トークンを入力してください。")
+    settings(values)
     routes = load_servers(values)
     if not routes and values["DISCORD_DM_ENABLED"] != "1":
         raise ValueError("サーバーを登録するか、個人チャットを有効にしてください。")
@@ -96,8 +97,38 @@ class Settings:
             ttk.Label(env, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
             var = tk.StringVar(value=values.get(key) or "")
             self.fields[key] = var
-            ttk.Entry(env, textvariable=var, show="*" if key in {"DISCORD_TOKEN", "OPENAI_API_KEY"} else "").grid(
+            ttk.Entry(env, textvariable=var, show="*" if key == "DISCORD_TOKEN" else "").grid(
                 row=row, column=1, sticky="ew")
+        row = len(FIELDS)
+        ttk.Label(env, text="回答サービス").grid(row=row, column=0, sticky="w")
+        selector = ttk.Combobox(env, values=[p.label for p in PROVIDERS.values()], state="readonly")
+        selector.grid(row=row, column=1, sticky="ew")
+        provider = values.get("AI_PROVIDER", "openai")
+        selector.current(list(PROVIDERS).index(provider) if provider in PROVIDERS else 0)
+        self.fields["AI_PROVIDER"] = tk.StringVar()
+        panels = {}
+        for ident, service in PROVIDERS.items():
+            panel = panels[ident] = ttk.Frame(env)
+            panel.columnconfigure(1, weight=1)
+            entries = [(ident.upper() + "_MODEL", "モデル ID"), (ident.upper() + "_API_KEY",
+                       "API キー（任意）" if not service.usage else "API キー")]
+            if not service.usage:
+                entries.append((ident.upper() + "_BASE_URL", "接続先 URL（/v1 まで）"))
+            for index, (key, label) in enumerate(entries):
+                var = self.fields[key] = tk.StringVar(value=values.get(key) or "")
+                ttk.Label(panel, text=label).grid(row=index, column=0, sticky="w", padx=(0, 8))
+                ttk.Entry(panel, textvariable=var, show="*" if key.endswith("_KEY") else "").grid(
+                    row=index, column=1, sticky="ew", pady=3)
+
+        def select_provider(event=None):
+            ident = list(PROVIDERS)[selector.current()]
+            self.fields["AI_PROVIDER"].set(ident)
+            for panel in panels.values():
+                panel.grid_remove()
+            panels[ident].grid(row=row + 1, column=0, columnspan=2, sticky="ew")
+
+        selector.bind("<<ComboboxSelected>>", select_provider)
+        select_provider()
         servers = ttk.Frame(tabs, padding=12)
         tabs.insert(1, servers, text="サーバー・DM")
         legacy = saved.get("DISCORD_GUILD_ID", "")
@@ -385,7 +416,7 @@ class Settings:
             status = {"停止中": "Botプロセスは停止中", "起動待ち": "Botを起動しています…",
                       "不明": "稼働版を確認できません"}
             label = status.get(running, "Botプロセスは起動中")
-            notice = key_notice(ROOT / "data")
+            notice = key_notice(ROOT / "data", dotenv_values(ROOT / ".env", interpolate=False).get("AI_PROVIDER", "openai"))
             self.status.config(text=f"{label}　／　{notice}" if notice else label)
             delay = 500 if running == "起動待ち" else 3000
         else:

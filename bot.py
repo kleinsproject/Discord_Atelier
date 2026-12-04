@@ -13,6 +13,7 @@ from openai import AsyncOpenAI
 from cogs.chat import ChatCog
 from atelier.core import Quota, ids, load_note
 from atelier.servers import load_servers
+from atelier.providers import ChatClient, settings
 from atelier.key_status import check_key
 from atelier.sessions import Sessions
 from atelier.shared_files import SharedFiles
@@ -27,7 +28,9 @@ class PixolBot(commands.Bot):
                          intents=discord.Intents(guilds=True, guild_messages=True, dm_messages=True, message_content=content,
                                                 members=members),
                          allowed_mentions=discord.AllowedMentions.none())
-        self.ai = AsyncOpenAI(timeout=45, max_retries=0)
+        self.provider, self.model, key, base = settings(os.environ)
+        self.ai = (AsyncOpenAI(api_key=key, timeout=45, max_retries=0) if self.provider == "openai"
+                   else ChatClient(base, key, self.provider))
         legacy = os.getenv("DISCORD_GUILD_ID", "").strip()
         self.servers = load_servers(os.environ)
         self.routes = {gid: server.write for gid, server in self.servers.items()}
@@ -38,7 +41,6 @@ class PixolBot(commands.Bot):
         self.ambient_limit = int(os.getenv("AMBIENT_DAILY_LIMIT", "80"))
         if not 0 <= self.ambient_limit <= 1000:
             raise ValueError("AMBIENT_DAILY_LIMIT は0〜1000")
-        self.model = os.getenv("OPENAI_MODEL", "gpt-6-luna")
         daily = int(os.getenv("DAILY_CALL_LIMIT", "40"))
         if not 1 <= daily <= 1000:
             raise ValueError("DAILY_CALL_LIMIT は1〜1000")

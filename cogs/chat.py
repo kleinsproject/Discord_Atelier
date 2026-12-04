@@ -81,13 +81,15 @@ async def model_response(bot, **kwargs):
     weekday = "月火水木金土日"[now.weekday()]
     kwargs["instructions"] += f"\nBotのPCの現在日時: {now:%Y-%m-%d}（{weekday}）{now:%H:%M:%S %z}"
     try:
-        response = await bot.ai.responses.create(**kwargs)
+        provider = getattr(bot, "provider", "openai")
+        create = bot.ai.responses.create if provider == "openai" else bot.ai.answer
+        response = await create(**kwargs)
     except OpenAIError as error:
         status = key_failure(error)
         if status:
-            save_status(bot.sessions.path.parent, status)
+            save_status(bot.sessions.path.parent, status, provider)
         raise
-    save_status(bot.sessions.path.parent, "")
+    save_status(bot.sessions.path.parent, "", provider)
     return response
 
 
