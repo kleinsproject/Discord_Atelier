@@ -16,7 +16,7 @@ from atelier.core import ids
 from atelier.servers import Server, channel_rows, discord_id, dump_servers, load_servers
 from atelier.key_status import key_notice
 from atelier.shared_files import SharedFiles
-from atelier.version import installed_version, running_version
+from atelier.version import RELEASES, check_release, installed_version, running_version, zip_version
 from tray import start_tray
 from atelier.windows_instance import tray_visible
 
@@ -64,7 +64,9 @@ class Settings:
         self.pending_version = None
         self.restart_until = 0
         window.protocol("WM_DELETE_WINDOW", self.close)
-        window.title("Discord Atelier")
+        self.release = zip_version(ROOT)
+        self.update_check = self.reader.submit(check_release, self.release) if self.release else None
+        window.title(f"Discord Atelier v{self.release}" if self.release else "Discord Atelier")
         window.minsize(660, 570)
         window.option_add("*Font", "{Yu Gothic UI} 10")
         shell = ttk.Frame(window, padding=14)
@@ -72,7 +74,10 @@ class Settings:
         self.status = ttk.Label(shell, text="稼働状態を確認中…")
         self.status.pack(anchor="w", pady=(0, 8))
         self.version = ttk.Label(shell)
-        self.version.pack(anchor="w", pady=(0, 6))
+        if self.release:
+            self.release_button = ttk.Button(shell)
+        else:
+            self.version.pack(anchor="w", pady=(0, 6))
         tabs = ttk.Notebook(shell)
         tabs.pack(fill="both", expand=True)
         env = ttk.Frame(tabs, padding=12)
@@ -304,15 +309,25 @@ class Settings:
     def poll_versions(self):
         if self.refresh_timer is not None:
             self.window.after_cancel(self.refresh_timer)
-        if self.pending_version is None:
+        if self.update_check is not None and self.update_check.done():
+            newer = self.update_check.result()
+            self.update_check = None
+            if newer or newer is None:
+                label = "新しいバージョンを開く" if newer else "更新を確認できませんでした（リリース一覧を開く）"
+                url = RELEASES + "/tag/" + newer if newer else RELEASES
+                self.release_button.configure(text=label, command=lambda: os.startfile(url))
+                self.release_button.pack(before=self.status, anchor="w", pady=(0, 6))
+        if not self.release and self.pending_version is None:
             self.pending_version = self.reader.submit(installed_version)
-        if self.pending_version.done():
-            installed = self.pending_version.result()
-            self.pending_version = None
+        if self.release or self.pending_version.done():
+            if not self.release:
+                installed = self.pending_version.result()
+                self.pending_version = None
             running = running_version()
             if running == "停止中" and monotonic() < self.restart_until:
                 running = "起動待ち"
-            self.version.config(text=f"アプリ {installed}　／　稼働版 {running}")
+            if not self.release:
+                self.version.config(text=f"アプリ {installed}　／　稼働版 {running}")
             self.stop_button.configure(state="disabled" if running in ("停止中", "起動待ち") else "normal")
             self.show_tray.configure(state="disabled" if tray_visible() else "normal")
             status = {"停止中": "Botプロセスは停止中", "起動待ち": "Botを起動しています…",

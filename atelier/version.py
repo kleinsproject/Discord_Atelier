@@ -3,11 +3,52 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 UNKNOWN = "不明"
+REPO = "kleinsproject/Discord_Atelier"
+RELEASES = f"https://github.com/{REPO}/releases"
+NUMBER = r"(?:0|[1-9][0-9]*)"
+VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
+
+
+def zip_version(root=ROOT):
+    if (root / ".git").exists():
+        return None
+    try:
+        value = json.loads((root / "atelier-build.json").read_text(encoding="utf-8-sig"))["version"]
+        return value if isinstance(value, str) and re.fullmatch(VERSION, value) else None
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+
+
+def check_release(current):
+    """Return a newer stable tag, '' when current, or None when unavailable."""
+    endpoint = f"repos/{REPO}/releases/latest"
+    try:
+        try:
+            request = Request("https://api.github.com/" + endpoint, headers={"User-Agent": "Discord-Atelier"})
+            with urlopen(request, timeout=5) as response:
+                release = json.load(response)
+        except HTTPError as exc:
+            gh = shutil.which("gh.exe") if exc.code in (403, 404) else None
+            if not gh:
+                return None
+            release = json.loads(subprocess.check_output(
+                [gh, "api", "--hostname", "github.com", endpoint], timeout=6, stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+        tag = release["tag_name"]
+        if release.get("draft") or release.get("prerelease") or not re.fullmatch("v" + VERSION, tag):
+            return None
+        newer = tuple(map(int, tag[1:].split("."))) > tuple(map(int, current.split(".")))
+        return tag if newer else ""
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
 
 
 def installed_version(root=ROOT):
@@ -21,6 +62,9 @@ def installed_version(root=ROOT):
             revision = git("rev-parse", "--short", "HEAD").decode("ascii")
             edited = bool(git("status", "--porcelain", "--untracked-files=normal"))
         else:
+            version = zip_version(root)
+            if version:
+                return version
             manifest = json.loads((root / "atelier-build.json").read_text(encoding="utf-8-sig"))
             revision = manifest["revision"]
             edited = manifest["edited"]

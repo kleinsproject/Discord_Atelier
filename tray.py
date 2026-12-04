@@ -16,9 +16,9 @@ def start_tray():
 
 def status_lines(running):
     from atelier.key_status import key_notice
-    from atelier.version import installed_version
+    from atelier.version import installed_version, zip_version
 
-    lines = [f"アプリ {installed_version()}　／　稼働版 {running}"]
+    lines = [] if zip_version() else [f"アプリ {installed_version()}　／　稼働版 {running}"]
     notice = key_notice(ROOT / "data")
     if notice:
         lines.append(notice)
@@ -61,9 +61,11 @@ def run_tray():
             gui.SetForegroundWindow(hwnd)
             running = running_version()
             stopped = running == "停止中"
-            for line in status_lines(running):
+            lines = status_lines(running)
+            for line in lines:
                 gui.AppendMenu(menu, wc.MF_GRAYED, 0, line)
-            gui.AppendMenu(menu, wc.MF_SEPARATOR, 0, "")
+            if lines:
+                gui.AppendMenu(menu, wc.MF_SEPARATOR, 0, "")
             actions = ((7 if stopped else 1, "Botを起動" if stopped else "Botを再起動"),
                        (2, "Botは停止中" if stopped else "Botを停止"),
                        (3, "設定アプリを開く"), (4, "Discord Developer Portal を開く"),
