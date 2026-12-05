@@ -9,6 +9,10 @@ import httpx
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAIError
 
 
+class InvalidModelResponse(OpenAIError):
+    code = "format"
+
+
 @dataclass(frozen=True)
 class Provider:
     label: str
@@ -76,8 +80,9 @@ class ChatClient:
                 body = response.json()
             except ValueError:
                 body = {}
+            detail = body.get("error", body) if isinstance(body, dict) else {}
             raise APIStatusError(f"HTTP {response.status_code}", response=response,
-                                 body=body.get("error", body) if isinstance(body, dict) else {})
+                                 body={"message": detail} if isinstance(detail, str) else detail)
         return response
 
     async def answer(self, *, model, input, instructions, max_output_tokens, tools=(), tool_choice=None,
@@ -121,6 +126,8 @@ class ChatClient:
             choice = response.json()["choices"][0]
             message = choice["message"]
             finish = choice["finish_reason"]
+            if message.get("refusal"):
+                finish = "refusal"
             content = message.get("content") or ""
             if not isinstance(content, str):
                 raise ValueError
@@ -137,7 +144,7 @@ class ChatClient:
                 output.append(SimpleNamespace(type="function_call", name=fn["name"], arguments=arguments,
                                               call_id=call["id"]))
         except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
-            raise OpenAIError("回答サービスの応答形式を読み取れません。") from exc
+            raise InvalidModelResponse("回答サービスの応答形式を読み取れません。") from exc
         return SimpleNamespace(status="completed" if finish in ("stop", "tool_calls") else "incomplete",
                                incomplete_details=SimpleNamespace(reason="max_output_tokens" if finish == "length" else finish),
                                output_text=content, output=output)

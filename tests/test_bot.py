@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import call, AsyncMock, MagicMock, patch
 
 import discord
 import httpx
@@ -527,9 +527,8 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.bot.ai.responses.create.return_value = NS(status="incomplete", incomplete_details=NS(reason="max_output_tokens"),
                                                        output_text="", output=[])
         await self.cog.on_message(self.msg)
-        self.msg.add_reaction.assert_awaited_once_with("💸")
+        self.assertEqual(self.msg.add_reaction.await_args_list, [call("⚠️"), call("🤯")])
         self.msg.channel.send.assert_not_awaited()
-
         self.bot.sessions = Sessions(self.path / "state.db")
         self.assertEqual(self.bot.sessions.recent_failures("dm:2:3", self.msg.id + 1), [])
         self.assertEqual(self.bot.sessions.recent_failures(2, self.msg.id), [])
@@ -538,14 +537,16 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.bot.ai.responses.create.return_value = decision_response("SKIP")
         await self.cog.on_message(self.msg)
         context = json.loads(self.bot.ai.responses.create.await_args.kwargs["input"])["recent"]
-        self.assertIn("返信判定の処理失敗。出力上限", context[-1])
-        self.assertIn("💸を付けた", context[-1])
+        self.assertIn("返信するかの判定中に出力上限", context[-1])
+        self.assertIn("⚠️ 🤯を付けた", context[-1])
         with patch("atelier.sessions.time", return_value=10**10):
             self.assertEqual(self.bot.sessions.recent_failures(2, self.msg.id), [])
 
     async def test_model_error_reactions(self):
         for status, code, headers, emoji in [
-            (503, None, {}, "💀"), (408, None, {}, "♾️"), (429, None, {}, "🚫"),
+            (400, "context_length_exceeded", {}, "📚"), (404, "model_not_found", {}, "🔧"),
+            (403, None, {}, "🚫"), (402, None, {}, "💸"),
+            (503, None, {}, "💀"), (408, None, {}, "♾️"), (429, None, {}, "❓"),
             (429, "rate_limit_exceeded", {}, "⏳"), (429, None, {"Retry-After": "2"}, "⏳"),
             (429, "insufficient_quota", {"Retry-After": "2"}, "💸")
         ]:
@@ -553,9 +554,15 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                 response = httpx.Response(status, headers=headers, request=httpx.Request("POST", "https://example.invalid"))
                 self.bot.ai.responses.create.side_effect = APIStatusError("error", response=response, body={"code": code})
                 await self.cog.on_message(self.msg)
-                self.msg.add_reaction.assert_awaited_once_with(emoji)
+                self.assertEqual(self.msg.add_reaction.await_args_list, [call("⚠️"), call(emoji)])
                 self.msg.add_reaction.reset_mock()
+                self.cog.blocked = False
         self.msg.channel.send.assert_not_awaited()
+
+    async def test_output_limit_during_answer(self):
+        self.bot.ai.responses.create.return_value = NS(status="incomplete", incomplete_details=NS(reason="max_output_tokens"))
+        await self.cog.on_message(self.msg)
+        self.assertEqual(self.msg.add_reaction.await_args_list, [call("⚠️"), call("🗯️")])
 
     async def test_expired_key_startup_reaction_and_recovery(self):
         response = httpx.Response(401, request=httpx.Request("GET", "https://example.invalid"))
@@ -566,7 +573,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("有効期限が切れました", key_notice(self.path))
         self.bot.ai.responses.create.side_effect = error
         await self.cog.on_message(self.msg)
-        self.msg.add_reaction.assert_awaited_once_with("🔑")
+        self.assertEqual(self.msg.add_reaction.await_args_list, [call("⚠️"), call("🔑")])
         self.bot.ai.responses.create.side_effect = None
         self.bot.ai.responses.create.return_value = NS(output=[], output_text="復帰")
         await self.cog.on_message(self.msg)
@@ -575,10 +582,10 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_decision_and_timeout(self):
         self.msg.mentions = []
         self.bot.ai.responses.create.side_effect = [decision_response("unknown"), TimeoutError(), decision_response("SKIP")]
-        for emoji in ("🚫", "♾️", None):
+        for emoji in ("🧩", "♾️", None):
             await self.cog.on_message(self.msg)
             if emoji:
-                self.msg.add_reaction.assert_awaited_once_with(emoji)
+                self.assertEqual(self.msg.add_reaction.await_args_list, [call("⚠️"), call(emoji)])
             else:
                 self.msg.add_reaction.assert_not_awaited()
             self.msg.add_reaction.reset_mock()

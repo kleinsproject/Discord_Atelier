@@ -16,6 +16,7 @@ from dotenv import dotenv_values, set_key
 from atelier.core import ids
 from atelier.servers import Server, channel_rows, discord_id, dump_servers, load_servers
 from atelier.key_status import key_notice
+from atelier.failures import Failure, WARNING
 from atelier.providers import PROVIDERS, settings
 from atelier.shared_files import SharedFiles
 from atelier.version import RELEASES, check_release, installed_version, running_version, zip_version
@@ -168,6 +169,12 @@ class Settings:
                                 ("登録を外す", self.remove_folder)):
             ttk.Button(toolbar, text=label, command=callback).pack(side="left", padx=2)
         foot = ttk.Frame(shell)
+        help_page = ttk.Frame(tabs, padding=12)
+        tabs.add(help_page, text="ヘルプ")
+        ttk.Label(help_page, text="エラーリアクション").pack(anchor="w")
+        ttk.Label(help_page, text=f"{WARNING} がエラーの目印です。続く絵文字が原因を示します。").pack(anchor="w", pady=(4, 8))
+        for failure in Failure:
+            ttk.Label(help_page, text=f"{failure.emoji}　{failure.label}").pack(anchor="w")
         foot.pack(fill="x", pady=(10, 0))
         self.startup = tk.BooleanVar()
         ttk.Checkbutton(foot, text="ログオン時に起動", variable=self.startup,

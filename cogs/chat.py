@@ -10,12 +10,13 @@ from time import monotonic
 import discord
 import aiohttp
 from discord.ext import commands, tasks
-from openai import APITimeoutError, OpenAIError
+from openai import OpenAIError
 
 from atelier.core import MAX_QUESTION, Quota, load_note, load_prompt
 from atelier.creative import public_channel, revisit
 from atelier.history import History, TOOLS, function, string, readable, shareable, source_for
 from atelier.reactions import split_leading_emojis
+from atelier.failures import Failure, WARNING, classify
 from atelier.key_status import key_failure, save_status
 from atelier.webpage import expand_url, read_page
 from atelier.shared_urls import shared_pages, attachment_inputs, message_urls
@@ -44,37 +45,19 @@ QUOTING = re.compile(r"そのまま|原文|復唱")
 PEOPLE_CUE = re.compile(r"呼[ばびぶん]|あだ名|別名|ニックネーム|担当|得意|趣味|描いて|作って|好き")
 AMBIENT_REACTIONS = ("👍", "🎉", "👏", "✨", "🙏", "💪", "😊", "😂")
 
-BILLING_CODES = {"credit_balance_exhausted", "insufficient_quota", "organization_usage_limit_exceeded",
-                 "organization_spend_limit_exceeded", "project_spend_limit_exceeded"}
-
-
 class ModelFailure(Exception):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
 
 
-def failure_emoji(error):
-    if key_failure(error):
-        return "🔑"
-    status = getattr(error, "status_code", None)
-    code = getattr(error, "code", None)
-    if status is not None and 500 <= status <= 599 or code == "server_error":
-        return "💀"
-    if isinstance(error, (TimeoutError, APITimeoutError)) or status == 408 or code in {"timeout", "request_timeout"}:
-        return "♾️"
-    if code in BILLING_CODES or code in {"max_output_tokens", "context_length_exceeded"}:
-        return "💸"
-    headers = getattr(getattr(error, "response", None), "headers", {})
-    if code == "rate_limit_exceeded" or (status == 429 and ("retry-after" in headers or "retry-after-ms" in headers)):
-        return "⏳"
-    return "🚫"
-
-
 def check_response(result):
     if getattr(result, "status", "completed") != "completed":
         raise ModelFailure(getattr(getattr(result, "incomplete_details", None), "reason", None)
                            or getattr(getattr(result, "error", None), "code", None) or result.status)
+    if any(getattr(part, "type", None) == "refusal" for item in getattr(result, "output", ())
+           for part in (getattr(item, "content", None) or ())):
+        raise ModelFailure("refusal")
 
 
 async def model_response(bot, **kwargs):
@@ -304,23 +287,24 @@ class ChatCog(commands.Cog):
 
     async def report_failure(self, msg, stage, error):
         code = getattr(error, "code", None)
-        if code in BILLING_CODES:
+        failure = classify(error, stage)
+        if failure == Failure.BILLING:
             self.blocked = True
-        emoji = failure_emoji(error)
+        emoji = failure.emoji
         log.warning("Model failure message=%s stage=%s type=%s code=%s status=%s reaction=%s",
                     msg.id, stage, type(error).__name__, code, getattr(error, "status_code", None), emoji)
-        try:
-            await msg.add_reaction(emoji)
-        except discord.HTTPException as exc:
-            log.warning("Failure reaction unavailable message=%s status=%s code=%s", msg.id, exc.status, exc.code)
-            reaction = ""
-        else:
-            reaction = f" {emoji}を付けた。"
+        added = []
+        for mark in (WARNING, emoji):
+            try:
+                await msg.add_reaction(mark)
+                added.append(mark)
+            except discord.HTTPException as exc:
+                log.warning("Failure reaction unavailable message=%s status=%s code=%s", msg.id, exc.status, exc.code)
+        reaction = f" {' '.join(added)}を付けた。" if added else ""
         channel = f"dm:{msg.channel.id}:{msg.author.id}" if msg.guild is None else msg.channel.id
         try:
             step = {"decision": "返信判定", "dm": "DMの応答", "answer": "チャンネルの応答"}[stage]
-            reason = "出力上限に達した" if code == "max_output_tokens" else "エラーが発生した"
-            self.bot.sessions.record_failure(channel, msg.id, f"{step}の処理失敗。{reason}ため、この投稿に返答できなかった。{reaction}")
+            self.bot.sessions.record_failure(channel, msg.id, f"{step}の処理失敗。{failure.label}。{reaction}")
         except sqlite3.Error:
             log.warning("Could not record model failure message=%s", msg.id)
 
@@ -408,12 +392,14 @@ class ChatCog(commands.Cog):
         bot = self.bot
         text = msg.content.strip()
         if not text or len(text) > MAX_QUESTION:
+            await self.report_failure(msg, "dm", ModelFailure("invalid_input"))
             await self.send_text(msg, "質問を1〜1200文字で書いてください。")
             return
         if self.blocked:
             await self.report_failure(msg, "dm", ModelFailure("insufficient_quota"))
             return
         if not bot.quota.take(msg.author.id):
+            await self.report_failure(msg, "dm", ModelFailure("local_limit"))
             await self.send_text(msg, "利用上限または連投制限です。")
             return
         key = f"dm:{msg.channel.id}:{msg.author.id}"
@@ -433,8 +419,9 @@ class ChatCog(commands.Cog):
                 bot.sessions.append(key, turns, text, answer)
         except (OpenAIError, TimeoutError, ModelFailure) as e:
             await self.report_failure(msg, "dm", e)
-        except (OSError, discord.HTTPException):
+        except (OSError, sqlite3.Error, discord.HTTPException) as error:
             log.warning("DM storage or delivery failed message=%s", msg.id, exc_info=True)
+            await self.report_failure(msg, "dm", error)
 
     @commands.Cog.listener()
     async def on_message(self, msg):
@@ -517,6 +504,7 @@ class ChatCog(commands.Cog):
         log.info("Received Discord request message=%s trigger=%s", msg.id,
                  "mention" if direct else "sole-role-recipient" if role_ping else "reply" if reply else "context" if ambient else "name")
         if not question or len(question) > MAX_QUESTION:
+            await self.report_failure(msg, "answer", ModelFailure("invalid_input"))
             await self.send_text(msg, "質問を1〜1200文字で書いてください。")
             return
         try:
@@ -537,11 +525,11 @@ class ChatCog(commands.Cog):
             source = source_for(msg, question)
             server = bot.servers[msg.guild.id]
             if source.id not in server.write and source.id not in server.read:
-                raise ValueError("このチャンネルは履歴の参照先に登録されていません。")
+                raise PermissionError("このチャンネルは履歴の参照先に登録されていません。")
             if not readable(source, msg):
-                raise ValueError("あなたとBotの両方に、参照先の閲覧・履歴権限が必要です。")
+                raise PermissionError("あなたとBotの両方に、参照先の閲覧・履歴権限が必要です。")
             if not shareable(source, msg):
-                raise ValueError("このチャンネル全員への公開を確認できません。参照先で直接質問してください。")
+                raise PermissionError("このチャンネル全員への公開を確認できません。参照先で直接質問してください。")
             exact = bool(REPEAT.search(question) and QUOTING.search(question))
             if not exact and self.blocked:
                 await self.report_failure(msg, "answer", ModelFailure("insufficient_quota"))
@@ -549,7 +537,9 @@ class ChatCog(commands.Cog):
             if not exact and not bot.quota.take(msg.author.id):
                 if ambient:
                     return
-                raise ValueError("利用上限または連投制限です。少し待つかBot所有者に確認してください。")
+                await self.report_failure(msg, "answer", ModelFailure("local_limit"))
+                await self.send_text(msg, "利用上限または連投制限です。少し待つかBot所有者に確認してください。")
+                return
             async with self.locks[msg.channel.id], msg.channel.typing():
                 turns = bot.sessions.read(msg.channel.id)
                 prompt = f"現在のBot表示名: {name}\n依頼者: {msg.author.display_name}\n対象: #{source.name}\n質問: {question}"
@@ -566,18 +556,21 @@ class ChatCog(commands.Cog):
                     answer = await asyncio.wait_for(generate(bot, turns, live_prompt, history), timeout=90)
                     source = history.source
                 if not readable(source, msg) or not shareable(source, msg):
-                    raise ValueError("参照先の閲覧権限が変更されました。")
+                    raise PermissionError("参照先の閲覧権限が変更されました。")
                 if not exact:
                     answer = await self.forward_quote(msg, answer, history)
                 await self.deliver(msg, answer, exact)
                 bot.sessions.append(msg.channel.id, turns, prompt, answer)
-        except ValueError as e:
+        except (ValueError, PermissionError) as e:
+            await self.report_failure(msg, "answer", e)
             await self.send_text(msg, str(e))
         except (OpenAIError, TimeoutError, ModelFailure) as e:
             await self.report_failure(msg, "answer", e)
-        except (OSError, discord.HTTPException):
+        except (OSError, sqlite3.Error, discord.HTTPException) as e:
             log.warning("Discord or local storage unavailable", exc_info=True)
-            await self.send_text(msg, "取得または送信に失敗しました。権限や接続を確認してください。")
+            await self.report_failure(msg, "answer", e)
+            if not isinstance(e, discord.HTTPException):
+                await self.send_text(msg, "取得または送信に失敗しました。権限や接続を確認してください。")
 
     async def forward_quote(self, msg, answer, history):
         marker = re.search(r"\[\[転送:([0-9]{1,20})\]\]\s*$", answer)
