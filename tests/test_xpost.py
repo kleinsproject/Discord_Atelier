@@ -4,9 +4,21 @@ from unittest.mock import AsyncMock, patch
 
 from atelier.shared_urls import attachment_inputs, shared_pages
 from atelier.xpost import post_text, shared_post
+from atelier.webpage import extract_html, PAGE_LIMIT
+from yarl import URL
 
 
 class SharedPostTests(unittest.IsolatedAsyncioTestCase):
+    def test_page_metadata_fits_without_shortening_body(self):
+        html = '<html><head><title>T</title><meta property="og:description" content="D"></head><body>text</body></html>'
+        prefix = "タイトル: T\nページ説明: D\n\n"
+        for size, complete, include in [(PAGE_LIMIT - len(prefix), True, True),
+                                        (PAGE_LIMIT - len(prefix) + 1, True, False), (12, False, False)]:
+            body = "a" * size
+            with patch("atelier.webpage.trafilatura.extract", return_value=body):
+                text, _ = extract_html(html, URL("https://example.org"), False, complete=complete)
+            self.assertEqual(text, prefix + body if include else body)
+
     async def test_single_shared_status(self):
         url = "https://twitter.com/atelier/status/1234567890"
         with patch("atelier.shared_urls.read_post", new_callable=AsyncMock, return_value={"text": "投稿本文"}) as fetch:

@@ -11,6 +11,7 @@ import trafilatura
 from aiohttp.resolver import ThreadedResolver
 from yarl import URL
 
+PAGE_LIMIT = 8000
 
 class PublicResolver(ThreadedResolver):
     async def resolve(self, host, port=0, family=socket.AF_INET):
@@ -87,7 +88,7 @@ def expand_url(template, values):
     return public_url(URL(slot.sub(lambda m: quote(values[m[1]], safe=""), template)))
 
 
-def extract_html(html, url, include_links):
+def extract_html(html, url, include_links, *, complete=True):
     body = trafilatura.extract(html, url=str(url), output_format="markdown", include_tables=True,
                                include_links=False, include_comments=False)
     links = {}
@@ -98,6 +99,23 @@ def extract_html(html, url, include_links):
         links = parser.links
         if not body:
             body = "\n".join(line.strip() for line in "".join(parser.parts).splitlines() if line.strip())
+    if complete and len(body) < PAGE_LIMIT:
+        tree = trafilatura.load_html(html)
+        head = tree.find("head") if tree is not None else None
+        if head is not None:
+            meta = {}
+            for tag in head.iter("meta"):
+                key = (tag.get("name") or tag.get("property") or "").lower()
+                if tag.get("content", "").strip():
+                    meta.setdefault(key, tag.get("content"))
+            title = head.findtext("title") or meta.get("og:title", "")
+            description = meta.get("description") or meta.get("og:description", "")
+            lines = [f"{label}: {' '.join(value.split())}" for label, value in
+                     (("タイトル", title), ("ページ説明", description)) if value.strip()]
+            if lines:
+                combined = "\n".join(lines) + "\n\n" + body
+                if len(combined) <= PAGE_LIMIT:
+                    body = combined
     return body, links
 
 
@@ -126,9 +144,10 @@ async def read_page(url, *, include_links=False):
                     body = raw.decode(response.charset or "utf-8", errors="replace")
                     links = {}
                     if response.content_type != "text/plain":
-                        body, links = await asyncio.to_thread(extract_html, body, url, include_links)
-                    result = {"url": str(url), "text": body[:8000],
-                              "truncated": len(raw) >= 512000 or len(body) > 8000}
+                        body, links = await asyncio.to_thread(extract_html, body, url, include_links,
+                                                              complete=len(raw) < 512000)
+                    result = {"url": str(url), "text": body[:PAGE_LIMIT],
+                              "truncated": len(raw) >= 512000 or len(body) > PAGE_LIMIT}
                     if include_links:
                         result["links"] = links
                     return result
