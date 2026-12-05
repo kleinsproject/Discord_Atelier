@@ -199,6 +199,17 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.source.history.assert_called_once()
         self.assertEqual(self.source.history.call_args.kwargs["before"].id, 100)
 
+    async def test_reread_post_from_previous_user_turn(self):
+        url = "https://x.com/example/status/123"
+        turns = [dict(role="user", content=url), dict(role="assistant", content="以前の感想")]
+        call = NS(type="function_call", name="read_webpage", arguments=json.dumps({"url": url}), call_id="x")
+        self.bot.ai.responses.create.side_effect = [NS(output=[call]), NS(output=[], output_text="感想")]
+        with patch("cogs.chat.shared_pages", side_effect=[{}, {url: {"url": url, "text": "以前の本文"}}]) as fetch:
+            await generate(self.bot, turns, "この投稿の続き", History(self.source, self.msg, True))
+        fetch.assert_awaited_with(url, keep_links=False)
+        result = self.bot.ai.responses.create.await_args.kwargs["input"][-1]
+        self.assertEqual(json.loads(result["output"])["text"], "以前の本文")
+
     async def test_public_restart_and_cross_channel(self):
         with patch("cogs.chat.generate", new_callable=AsyncMock, return_value="回答") as model:
             await self.cog.on_message(self.msg)

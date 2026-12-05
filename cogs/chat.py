@@ -17,7 +17,7 @@ from atelier.history import History, TOOLS, function, string, readable, shareabl
 from atelier.reactions import split_leading_emojis
 from atelier.key_status import key_failure, save_status
 from atelier.webpage import expand_url, read_page
-from atelier.shared_urls import shared_pages, attachment_inputs
+from atelier.shared_urls import shared_pages, attachment_inputs, message_urls
 
 log = logging.getLogger("atelier.chat")
 DOCUMENT_TOOLS = [
@@ -95,6 +95,8 @@ async def model_response(bot, **kwargs):
 
 async def generate(bot, turns, question, history):
     shared = await shared_pages(history.message.content, keep_links=True)
+    prior_urls = {url for turn in turns if turn.get("role") == "user"
+                  for url in message_urls(turn["content"])}
     inputs = [*turns, *attachment_inputs(shared), dict(role="user", content=question)]
     files = bot.files_by_guild.get(getattr(history.message.guild, "id", None))
     if files is None:
@@ -104,7 +106,7 @@ async def generate(bot, turns, question, history):
         instructions += "\nこの場で履歴を参照できるサーバー情報:\n" + json.dumps(history.directory, ensure_ascii=False)
     catalog = files.catalog()
     instructions += "\n登録場所:\n" + json.dumps(catalog, ensure_ascii=False)
-    page_tool = function("read_webpage", "公開ページを読む。質問か作業場の資料にあるHTTPS URLをそのまま指定。"
+    page_tool = function("read_webpage", "公開ページを読む。この会話で相手が共有した、または作業場の資料にあるHTTPS URLをそのまま指定。"
                          "ひな型の波括弧はurlに残し、各変数名と置換値をvaluesに渡す。2ページ目はlinksのURLをそのまま指定。",
                          {"url": string("資料または質問にあるURL・ひな型の原文"),
                           "include_links": dict(type="boolean", description="一覧から記事を選ぶ等、リンク先が必要なときだけtrue。既定はfalse。"),
@@ -165,7 +167,7 @@ async def generate(bot, turns, question, history):
                             for m in re.findall(r"https://[^\s<>\x22\x27\x60()\[\]「」]+", source)}
                     if web_reads and (web_reads >= 2 or url not in follow_links or values):
                         raise ValueError("一覧のlinksからリンク先を1件選んでください。")
-                    if not web_reads and url not in urls:
+                    if not web_reads and url not in urls and url not in prior_urls:
                         raise ValueError("質問や資料にあるURLをそのまま指定し、置換値はvaluesに入れてください。")
                     target = expand_url(url, values)
                     if any(not any(v in source for source in allowed_texts)
@@ -173,7 +175,11 @@ async def generate(bot, turns, question, history):
                         raise ValueError("置換値には質問・資料にある語やページ番号を指定してください。")
                     web_reads += 1
                     follow_links = {}
-                    result = await read_page(target, include_links=include_links)
+                    if url in prior_urls and not values:
+                        pages = await shared_pages(url, keep_links=include_links)
+                        result = pages[url]
+                    else:
+                        result = await read_page(target, include_links=include_links)
                     if web_reads == 1:
                         follow_links = result.get("links", {})
                 except ValueError as exc:
