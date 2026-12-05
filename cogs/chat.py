@@ -20,6 +20,7 @@ from atelier.failures import Failure, WARNING, classify
 from atelier.key_status import key_failure, save_status
 from atelier.webpage import expand_url, read_page
 from atelier.shared_urls import shared_pages, attachment_inputs, message_urls
+from atelier.vision import DEFAULT_QUESTION, first_image, user_turn
 
 log = logging.getLogger("atelier.chat")
 DOCUMENT_TOOLS = [
@@ -72,6 +73,12 @@ async def model_response(bot, **kwargs):
         status = key_failure(error)
         if status:
             save_status(bot.sessions.path.parent, status, provider)
+        body = getattr(error, "body", None)
+        if isinstance(body, dict) and getattr(error, "status_code", None) in (400, 415, 422):
+            detail = str(body.get("message", "")).lower()
+            if (any(word in detail for word in ("image", "vision", "multimodal")) and
+                    any(word in detail for word in ("not support", "unsupported", "doesn't support", "text-only", "text only"))):
+                raise ModelFailure("model_not_supported") from error
         raise
     save_status(bot.sessions.path.parent, "", provider)
     return response
@@ -81,7 +88,7 @@ async def generate(bot, turns, question, history):
     shared = await shared_pages(history.message.content, keep_links=True)
     prior_urls = {url for turn in turns if turn.get("role") == "user"
                   for url in message_urls(turn["content"])}
-    inputs = [*turns, *attachment_inputs(shared), dict(role="user", content=question)]
+    inputs = [*turns, *attachment_inputs(shared), await user_turn(history.message, question, getattr(bot, "provider", "openai"))]
     files = bot.files_by_guild.get(getattr(history.message.guild, "id", None))
     if files is None:
         raise ValueError("このサーバーの資料はこの場では参照できません。")
@@ -307,6 +314,8 @@ class ChatCog(commands.Cog):
             self.bot.sessions.record_failure(channel, msg.id, f"{step}の処理失敗。{failure.label}。{reaction}")
         except sqlite3.Error:
             log.warning("Could not record model failure message=%s", msg.id)
+        if code == "model_not_supported" and first_image(msg):
+            await self.send_text(msg, "このモデルでは画像を読み取れません。設定で画像入力対応のモデルを選んでください。")
 
     async def should_join(self, msg, name, context):
         files = self.bot.files_by_guild[msg.guild.id]
@@ -391,6 +400,8 @@ class ChatCog(commands.Cog):
     async def reply_dm(self, msg):
         bot = self.bot
         text = msg.content.strip()
+        if not text and first_image(msg):
+            text = DEFAULT_QUESTION
         if not text or len(text) > MAX_QUESTION:
             await self.report_failure(msg, "dm", ModelFailure("invalid_input"))
             await self.send_text(msg, "質問を1〜1200文字で書いてください。")
@@ -410,13 +421,17 @@ class ChatCog(commands.Cog):
                 response = await asyncio.wait_for(model_response(
                     bot, model=bot.model, store=False, max_output_tokens=1100,
                     instructions="\n".join([load_prompt("dm"), load_note(bot.note), *failures]),
-                    input=[*turns, *attachment_inputs(await shared_pages(text)), dict(role="user", content=text)]), timeout=90)
+                    input=[*turns, *attachment_inputs(await shared_pages(text)),
+                           await user_turn(msg, text, getattr(bot, "provider", "openai"))]), timeout=90)
                 check_response(response)
                 answer = response.output_text.strip()
                 if not answer:
                     raise ModelFailure("empty")
                 await self.deliver(msg, answer, False)
                 bot.sessions.append(key, turns, text, answer)
+        except ValueError as e:
+            await self.report_failure(msg, "dm", ModelFailure("invalid_input"))
+            await self.send_text(msg, str(e))
         except (OpenAIError, TimeoutError, ModelFailure) as e:
             await self.report_failure(msg, "dm", e)
         except (OSError, sqlite3.Error, discord.HTTPException) as error:
@@ -501,6 +516,8 @@ class ChatCog(commands.Cog):
                 question = question.replace(role.mention, "").strip()
         if called:
             question = question[len(called):].lstrip("、,:：!！?？ ")
+        if not question and first_image(msg):
+            question = DEFAULT_QUESTION
         log.info("Received Discord request message=%s trigger=%s", msg.id,
                  "mention" if direct else "sole-role-recipient" if role_ping else "reply" if reply else "context" if ambient else "name")
         if not question or len(question) > MAX_QUESTION:

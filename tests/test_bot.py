@@ -1,4 +1,6 @@
 import json
+import io
+import base64
 import asyncio
 import tempfile
 import unittest
@@ -8,6 +10,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import call, AsyncMock, MagicMock, patch
 
 import discord
+from PIL import Image
 import httpx
 from openai import APIStatusError
 import bot as entry
@@ -146,6 +149,34 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.bot.dm_enabled = False
         await self.cog.on_message(a)
         self.assertEqual(self.bot.ai.responses.create.await_count, 2)
+
+    async def test_image_is_read_only_after_join_and_is_not_stored(self):
+        data = io.BytesIO()
+        Image.new("RGB", (1800, 800)).save(data, "PNG")
+        attachment = NS(content_type="image/png", filename="screen.png", size=data.tell(),
+                        read=AsyncMock(return_value=data.getvalue()))
+        self.msg.attachments = [attachment, attachment]
+        self.msg.mentions = []
+        self.msg.content = "この文字を読んで"
+        self.bot.ai.responses.create.return_value = decision_response("SKIP")
+        await self.cog.on_message(self.msg)
+        attachment.read.assert_not_awaited()
+        self.msg.mentions = [self.bot.user]
+        self.bot.ai.responses.create.return_value = NS(output=[], output_text="読みました")
+        await self.cog.on_message(self.msg)
+        attachment.read.assert_awaited_once()
+        image = self.bot.ai.responses.create.await_args.kwargs["input"][-1]["content"][1]
+        self.assertEqual((image["type"], image["detail"]), ("input_image", "high"))
+        self.assertNotIn("base64", str(self.bot.sessions.read(self.msg.channel.id)))
+
+        from atelier.providers import PROVIDERS
+        from atelier.vision import user_turn
+        self.msg.content = "何の画面？"
+        for provider in PROVIDERS.keys() - {"openai"}:
+            turn = await user_turn(self.msg, self.msg.content, provider)
+            image = turn["content"][1]["image_url"]["url"]
+            with Image.open(io.BytesIO(base64.b64decode(image.split(",", 1)[1]))) as resized:
+                self.assertEqual(resized.width, 768)
 
     async def test_server_route_and_files_are_paired(self):
         self.bot.routes[8] = {90}

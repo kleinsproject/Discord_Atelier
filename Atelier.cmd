@@ -4,7 +4,7 @@ cd /d "%~dp0"
 if not exist ".venv\Scripts\python.exe" (
     py -3 -m venv .venv || goto failed
 )
-".venv\Scripts\python.exe" -c "import discord, openai, dotenv, emoji, tkinter, win32gui, trafilatura" >nul 2>&1
+".venv\Scripts\python.exe" -c "import discord, openai, dotenv, emoji, tkinter, win32gui, trafilatura, PIL.Image" >nul 2>&1
 if errorlevel 1 (
     ".venv\Scripts\python.exe" -m pip install -r requirements.txt || goto failed
 )
