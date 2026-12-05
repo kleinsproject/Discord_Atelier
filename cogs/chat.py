@@ -325,7 +325,6 @@ class ChatCog(commands.Cog):
         self.judging.add(channel)
         try:
             candidates = {}
-            guidance = files.guides()
             if (PEOPLE_CUE.search(msg.content) and public_channel(msg.channel)
                     and self.people_checks.take(msg.guild.id)):
                 for alias, root in files.roots.items():
@@ -344,7 +343,7 @@ class ChatCog(commands.Cog):
                         except (OSError, ValueError):
                             continue
             result = await asyncio.wait_for(model_response(self.bot,
-                model=self.bot.model, store=False, max_output_tokens=600,
+                model=self.bot.model, store=False, max_output_tokens=1024,
                 text={"format": {"type": "json_schema", "name": "turn_decision", "strict": True,
                       "schema": {"type": "object", "additionalProperties": False,
                                  "properties": {"decision": {"type": "string", "enum": ["JOIN", "REACT", "SKIP"]},
@@ -354,8 +353,13 @@ class ChatCog(commands.Cog):
                 instructions=load_prompt("ambient"),
                 input=json.dumps(dict(bot=name, alias=self.bot.alias, recent=context,
                                       speaker=msg.author.display_name, message=msg.content,
-                                      guides=guidance, **({"documents": {k: v[:400] for k, v in candidates.items()}}
+                                      **({"guides": files.guides(), "documents": {k: v[:400] for k, v in candidates.items()}}
                                          if candidates else {})), ensure_ascii=False)), timeout=45)
+            if getattr(result, "status", "") == "incomplete":
+                usage = getattr(result, "usage", None)
+                details = getattr(usage, "output_tokens_details", None)
+                log.info("Incomplete decision message=%s output_tokens=%s reasoning_tokens=%s", msg.id,
+                         getattr(usage, "output_tokens", None), getattr(details, "reasoning_tokens", None))
             check_response(result)
             try:
                 payload = json.loads(result.output_text)
