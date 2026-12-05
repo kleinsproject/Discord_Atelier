@@ -530,6 +530,19 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.msg.add_reaction.assert_awaited_once_with("💸")
         self.msg.channel.send.assert_not_awaited()
 
+        self.bot.sessions = Sessions(self.path / "state.db")
+        self.assertEqual(self.bot.sessions.recent_failures("dm:2:3", self.msg.id + 1), [])
+        self.assertEqual(self.bot.sessions.recent_failures(2, self.msg.id), [])
+        self.msg.id += 1
+        self.msg.content = "もう一度お願い"
+        self.bot.ai.responses.create.return_value = decision_response("SKIP")
+        await self.cog.on_message(self.msg)
+        context = json.loads(self.bot.ai.responses.create.await_args.kwargs["input"])["recent"]
+        self.assertIn("返信判定の処理失敗。出力上限", context[-1])
+        self.assertIn("💸を付けた", context[-1])
+        with patch("atelier.sessions.time", return_value=10**10):
+            self.assertEqual(self.bot.sessions.recent_failures(2, self.msg.id), [])
+
     async def test_model_error_reactions(self):
         for status, code, headers, emoji in [
             (503, None, {}, "💀"), (408, None, {}, "♾️"), (429, None, {}, "🚫"),

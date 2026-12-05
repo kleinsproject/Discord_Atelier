@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from time import monotonic
@@ -312,6 +313,16 @@ class ChatCog(commands.Cog):
             await msg.add_reaction(emoji)
         except discord.HTTPException as exc:
             log.warning("Failure reaction unavailable message=%s status=%s code=%s", msg.id, exc.status, exc.code)
+            reaction = ""
+        else:
+            reaction = f" {emoji}を付けた。"
+        channel = f"dm:{msg.channel.id}:{msg.author.id}" if msg.guild is None else msg.channel.id
+        try:
+            step = {"decision": "返信判定", "dm": "DMの応答", "answer": "チャンネルの応答"}[stage]
+            reason = "出力上限に達した" if code == "max_output_tokens" else "エラーが発生した"
+            self.bot.sessions.record_failure(channel, msg.id, f"{step}の処理失敗。{reason}ため、この投稿に返答できなかった。{reaction}")
+        except sqlite3.Error:
+            log.warning("Could not record model failure message=%s", msg.id)
 
     async def should_join(self, msg, name, context):
         files = self.bot.files_by_guild[msg.guild.id]
@@ -409,9 +420,10 @@ class ChatCog(commands.Cog):
         try:
             async with self.locks[key], msg.channel.typing():
                 turns = bot.sessions.read(key)
+                failures = bot.sessions.recent_failures(key, msg.id)
                 response = await asyncio.wait_for(model_response(
                     bot, model=bot.model, store=False, max_output_tokens=1100,
-                    instructions=load_prompt("dm") + "\n" + load_note(bot.note),
+                    instructions="\n".join([load_prompt("dm"), load_note(bot.note), *failures]),
                     input=[*turns, *attachment_inputs(await shared_pages(text)), dict(role="user", content=text)]), timeout=90)
                 check_response(response)
                 answer = response.output_text.strip()
@@ -493,6 +505,7 @@ class ChatCog(commands.Cog):
             except discord.HTTPException as e:
                 log.warning("Ambient history unavailable message=%s status=%s", msg.id, e.status)
         recent.append((now, f"{msg.author.display_name}: {msg.content[:180]}"))
+        context.extend(bot.sessions.recent_failures(msg.channel.id, msg.id))
         if ambient and not await self.should_join(msg, name, context):
             return
         question = re.sub(rf"<@!?{bot.user.id}>", "", msg.content).strip()

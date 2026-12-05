@@ -1,6 +1,7 @@
 """Only delivered public bot turns are persisted, with a fixed per-channel window."""
 import json
 import sqlite3
+from time import time
 from contextlib import closing
 
 
@@ -10,6 +11,8 @@ class Sessions:
         path.parent.mkdir(exist_ok=True, parents=True)
         with closing(sqlite3.connect(path)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS sessions (channel TEXT PRIMARY KEY, turns TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS recent_failures "
+                       "(message INTEGER PRIMARY KEY, channel TEXT NOT NULL, created REAL NOT NULL, note TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS sandbox_days (day TEXT PRIMARY KEY)")
             db.execute("CREATE TABLE IF NOT EXISTS sandbox_retries (day TEXT PRIMARY KEY)")
             db.execute("CREATE TABLE IF NOT EXISTS workshop_state (scope TEXT PRIMARY KEY, state TEXT NOT NULL)")
@@ -40,6 +43,18 @@ class Sessions:
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute("SELECT turns FROM sessions WHERE channel=?", (str(channel),)).fetchone()
         return json.loads(row[0]) if row else []
+
+    def record_failure(self, channel, message, note):
+        now = time()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM recent_failures WHERE created <= ?", (now - 900,))
+            db.execute("INSERT OR REPLACE INTO recent_failures VALUES (?, ?, ?, ?)", (message, str(channel), now, note))
+
+    def recent_failures(self, channel, before):
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute("SELECT message, note FROM recent_failures WHERE channel=? AND message<? AND created>? "
+                              "ORDER BY message DESC LIMIT 5", (str(channel), before, time() - 900)).fetchall()
+        return [f"Botの処理記録（投稿ID {message}）: {note}" for message, note in reversed(rows)]
 
     def append(self, channel, turns, question, answer):
         window = (turns + [dict(role="user", content=question[:1600]),
