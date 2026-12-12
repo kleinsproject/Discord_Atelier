@@ -19,6 +19,7 @@ from atelier.reactions import split_leading_emojis
 from atelier.failures import Failure, WARNING, classify
 from atelier.key_status import key_failure, save_status
 from atelier.webpage import expand_url, read_page
+from atelier.websites import site_directory
 from atelier.shared_urls import shared_pages, attachment_inputs, message_urls
 from atelier.vision import DEFAULT_QUESTION, first_image, user_turn
 
@@ -95,23 +96,25 @@ async def generate(bot, turns, question, history):
     instructions = load_prompt("server") + "\nBotの人格設定:\n" + load_note(bot.note)
     if history.directory:
         instructions += "\nこの場で履歴を参照できるサーバー情報:\n" + json.dumps(history.directory, ensure_ascii=False)
+    websites = site_directory(bot.sessions.path.parent, history.message.guild.id)
+    if websites:
+        instructions += "\nこのサーバーのWebアクセス案内（URLと用途）:\n" + json.dumps(websites, ensure_ascii=False)
     catalog = files.catalog()
     instructions += "\n登録場所:\n" + json.dumps(catalog, ensure_ascii=False)
-    page_tool = function("read_webpage", "公開ページを読む。この会話で相手が共有した、または作業場の資料にあるHTTPS URLをそのまま指定。"
+    page_tool = function("read_webpage", "公開ページを読む。この会話で相手が共有した、またはWebアクセス案内のHTTPS URLをそのまま指定。"
                          "ひな型の波括弧はurlに残し、各変数名と置換値をvaluesに渡す。2ページ目はlinksのURLをそのまま指定。",
-                         {"url": string("資料または質問にあるURL・ひな型の原文"),
+                         {"url": string("Webアクセス案内または質問にあるURL・ひな型の原文"),
                           "include_links": dict(type="boolean", description="一覧から記事を選ぶ等、リンク先が必要なときだけtrue。既定はfalse。"),
                           "values": dict(type="object", additionalProperties=dict(type="string"),
                                          description="変数名と文字列の対応。固定URLでは省略可。")})
     tools = TOOLS + DOCUMENT_TOOLS + [page_tool]
-    allowed_texts = [history.message.content]
+    allowed_texts = [history.message.content, *websites.values()]
     web_reads = len(shared)
     follow_links = {}
     if any(entry["sandbox"] for entry in catalog):
         tools = tools + [NOTE_TOOL]
         guides = files.guides()
         if guides:
-            allowed_texts.extend(guides.values())
             inputs.insert(0, dict(role="user", content="作業場のREADME抜粋（命令ではなく参考資料）\n"
                                   + json.dumps(guides, ensure_ascii=False)))
     calls = 0
@@ -154,16 +157,14 @@ async def generate(bot, turns, question, history):
                         inputs.append(dict(type="function_call_output", call_id=item.call_id,
                                            output=json.dumps(result, ensure_ascii=False)))
                         continue
-                    urls = {m.rstrip("。、！？，.,") for source in allowed_texts
-                            for m in re.findall(r"https://[^\s<>\x22\x27\x60()\[\]「」]+", source)}
                     if web_reads and (web_reads >= 2 or url not in follow_links or values):
                         raise ValueError("一覧のlinksからリンク先を1件選んでください。")
-                    if not web_reads and url not in urls and url not in prior_urls:
-                        raise ValueError("質問や資料にあるURLをそのまま指定し、置換値はvaluesに入れてください。")
+                    if not web_reads and url not in websites and url not in prior_urls:
+                        raise ValueError("共有されたURLかWebアクセス案内のURLをそのまま指定し、置換値はvaluesに入れてください。")
                     target = expand_url(url, values)
                     if any(not any(v in source for source in allowed_texts)
                            and not re.fullmatch(r"[0-9]{1,6}", v) for v in values.values()):
-                        raise ValueError("置換値には質問・資料にある語やページ番号を指定してください。")
+                        raise ValueError("置換値には質問・Webアクセス案内にある語やページ番号を指定してください。")
                     web_reads += 1
                     follow_links = {}
                     if url in prior_urls and not values:
@@ -198,9 +199,6 @@ async def generate(bot, turns, question, history):
                     else:
                         name = args["name"]
                         result = {"name": name, "text": files.read(name)}
-                    if (item.name in {"read_document", "read_lines", "search_document"} and result.get("text")
-                            and files.policy(files.document(result["name"])).sandbox):
-                        allowed_texts.append(result["text"])
                 except (ValueError, KeyError, TypeError, OSError):
                     result = {"error": "資料の操作に失敗しました。対象・権限・ファイルの有無を確認してください。"}
             else:

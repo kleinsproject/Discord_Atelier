@@ -19,6 +19,7 @@ from atelier.key_status import key_notice
 from atelier.failures import Failure, WARNING
 from atelier.providers import PROVIDERS, settings
 from atelier.shared_files import SharedFiles
+from atelier.website_tab import WebsiteTab
 from atelier.version import RELEASES, check_release, installed_version, running_version, zip_version
 from atelier.updater import prepare, update_lock
 from tray import start_tray
@@ -168,6 +169,8 @@ class Settings:
         for label, callback in (("追加", lambda: self.folder_dialog(None)), ("編集", self.edit_folder),
                                 ("登録を外す", self.remove_folder)):
             ttk.Button(toolbar, text=label, command=callback).pack(side="left", padx=2)
+        self.websites = WebsiteTab(tabs, ROOT, self.servers)
+        tabs.insert(2, self.websites, text="Webアクセス")
         foot = ttk.Frame(shell)
         help_page = ttk.Frame(tabs, padding=12)
         tabs.add(help_page, text="ヘルプ")
@@ -372,6 +375,7 @@ class Settings:
                     os.replace(staged / filename, ROOT / filename)
             self.status.config(text="設定を保存しました。接続・フォルダーの変更は再起動で反映します。")
             self.saved_form = self.form_state()
+            self.websites.configure_servers(self.servers)
             preview_provider(int(self.window.wm_frame(), 16))
             return True
         except (OSError, ValueError) as exc:

@@ -17,6 +17,7 @@ import bot as entry
 from cogs.chat import ChatCog, generate
 from atelier.core import Quota
 from atelier.creative import revisit
+from atelier.websites import WebsiteBook
 from atelier.history import History, source_for
 from atelier.sessions import Sessions
 from atelier.servers import Server, dump_servers, load_servers, resolve_channel
@@ -437,22 +438,27 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([str(call.args[0]) for call in fetch.await_args_list], [article])
             self.assertFalse(fetch.await_args.kwargs["include_links"])
 
-    async def test_read_site_list_then_wikipedia(self):
+    async def test_server_websites_without_reading_files(self):
         root = self.path / "shared_files"
         files = SharedFiles(self.path, rules={"机": dict(path="shared_files", read=True, edit=True, sandbox=True)})
         self.bot.files_by_guild[1] = files
-        (root / "README.md").write_text("サイトは websites.md にある。" + "あ"*900, encoding="utf8")
+        (root / "README.md").write_text("https://other.example/ " + "あ"*900, encoding="utf8")
         template = "https://ja.wikipedia.org/wiki/{term}"
-        (root / "websites.md").write_text(template, encoding="utf8")
+        WebsiteBook(self.path, 1).save(None, "用語辞典", template)
+        WebsiteBook(self.path, 2).save(None, "別のサーバー", "https://other.example/")
         self.msg.content = "俳句について調べて"
         def request(name, args):
             return NS(output=[NS(type="function_call", name=name, arguments=json.dumps(args), call_id=name)])
         self.bot.ai.responses.create.side_effect = [
-            request("read_document", {"name":"机/websites.md"}),
+            request("read_webpage", {"url":"https://other.example/"}),
             request("read_webpage", {"url":template, "values":{"term":"俳句"}}), NS(output=[], output_text="回答")]
         with patch("cogs.chat.read_page", new_callable=AsyncMock, return_value={"text":"本文"}) as fetch:
             await generate(self.bot, [], self.msg.content, History(self.source,self.msg,True))
+            fetch.assert_awaited_once()
             self.assertEqual(fetch.await_args.args[0].path, "/wiki/俳句")
+            instructions = self.bot.ai.responses.create.await_args_list[0].kwargs["instructions"]
+            self.assertIn(template, instructions)
+            self.assertNotIn("別のサーバー", instructions)
         self.assertLessEqual(len(files.guides()["机"].encode()), 2048)
         for call in self.bot.ai.responses.create.await_args_list:
             self.assertIn("現在日時", call.kwargs["instructions"])
