@@ -36,6 +36,13 @@ PROVIDERS = {
 }
 
 
+def memory_settings(values, provider):
+    prefix = provider.upper()
+    return {prefix + "_CHAT_MEMORY": values.get(prefix + "_CHAT_MEMORY", "0") == "1",
+            prefix + "_WORKSHOP_MEMORY": values.get(prefix + "_WORKSHOP_MEMORY",
+                                                       "1" if provider == "openai" else "0") == "1"}
+
+
 def settings(values):
     provider = values.get("AI_PROVIDER", "openai")
     if provider not in PROVIDERS:
@@ -95,9 +102,16 @@ class ChatClient:
         if text:
             fmt = text["format"]
             instructions += "\nJSON オブジェクトだけで回答してください。"
-            if "schema" in fmt:
+            if "schema" in fmt and fmt.get("name") != "workshop_action":
                 instructions += "\n" + json.dumps(fmt["schema"], ensure_ascii=False)
-            if self.provider != "anthropic":
+            if self.provider in ("local", "lmstudio") and "schema" in fmt:
+                body["response_format"] = {"type": "json_schema", "json_schema": {
+                    "name": fmt["name"], "strict": True, "schema": fmt["schema"]}}
+                if fmt["name"] == "chat_summary":
+                    body["temperature"] = 0
+                elif fmt["name"] == "workshop_action":
+                    body["temperature"] = 0.4
+            elif self.provider not in ("anthropic", "lmstudio"):
                 body["response_format"] = {"type": "json_object"}
         messages = [{"role": "system", "content": instructions}]
         for item in ([{"role": "user", "content": input}] if isinstance(input, str) else input):
@@ -131,6 +145,8 @@ class ChatClient:
             content = message.get("content") or ""
             if not isinstance(content, str):
                 raise ValueError
+            if text and content.strip().startswith("```") and content.strip().endswith("```"):
+                content = content.strip()[3:-3].removeprefix("json").strip()
             output = [SimpleNamespace(type="chat_message", message=message)]
             for call in message.get("tool_calls") or []:
                 call["id"] = call.get("id") or uuid4().hex

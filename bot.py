@@ -13,7 +13,7 @@ from openai import AsyncOpenAI
 from cogs.chat import ChatCog
 from atelier.core import Quota, ids, load_note
 from atelier.servers import load_servers
-from atelier.providers import ChatClient, settings
+from atelier.providers import ChatClient, memory_settings, settings
 from atelier.key_status import check_key
 from atelier.sessions import Sessions
 from atelier.shared_files import SharedFiles
@@ -38,6 +38,7 @@ class PixolBot(commands.Bot):
         users = os.getenv("DISCORD_USER_IDS", "").strip()
         self.allowed_users = ids(users) if users else None
         self.alias = os.getenv("BOT_NAME", "").strip()
+        self.chat_memory = memory_settings(os.environ, self.provider)[self.provider.upper() + "_CHAT_MEMORY"]
         self.ambient_limit = int(os.getenv("AMBIENT_DAILY_LIMIT", "80"))
         if not 0 <= self.ambient_limit <= 1000:
             raise ValueError("AMBIENT_DAILY_LIMIT は0〜1000")

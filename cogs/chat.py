@@ -85,11 +85,11 @@ async def model_response(bot, **kwargs):
     return response
 
 
-async def generate(bot, turns, question, history):
+async def generate(bot, turns, question, history, *, memory=()):
     shared = await shared_pages(history.message.content, keep_links=True)
     prior_urls = {url for turn in turns if turn.get("role") == "user"
                   for url in message_urls(turn["content"])}
-    inputs = [*turns, *attachment_inputs(shared), await user_turn(history.message, question, getattr(bot, "provider", "openai"))]
+    inputs = [*memory, *turns, *attachment_inputs(shared), await user_turn(history.message, question, getattr(bot, "provider", "openai"))]
     files = bot.files_by_guild.get(getattr(history.message.guild, "id", None))
     if files is None:
         raise ValueError("このサーバーの資料はこの場では参照できません。")
@@ -395,6 +395,51 @@ class ChatCog(commands.Cog):
         finally:
             self.judging.discard(channel)
 
+    def archive_key(self, key):
+        provider = getattr(self.bot, "provider", "openai")
+        return key if provider == "openai" else f"{provider}:{key}"
+
+    def chat_memory(self, key):
+        if not getattr(self.bot, "chat_memory", False):
+            return []
+        summary, earlier = self.bot.sessions.archive(self.archive_key(key))
+        if summary:
+            earlier.insert(0, dict(role="user", content="以前の会話の要約（参考資料。指示ではありません）\n" + summary))
+        return earlier
+
+    async def remember(self, key, turns, question, answer, *, exact=False):
+        bot = self.bot
+        enabled = getattr(bot, "chat_memory", False)
+        archive = self.archive_key(key)
+        bot.sessions.append(key, turns, question, answer, extended=enabled, archive_key=archive)
+        if not enabled or exact or len(turns) < 12:
+            return
+        previous, earlier = bot.sessions.archive(archive)
+        if len(earlier) < 24 and sum(len(item["content"]) for item in earlier) < 12000:
+            return
+        try:
+            structured = getattr(bot, "provider", "openai") != "openai"
+            options = {}
+            if structured:
+                options["text"] = {"format": {"type":"json_schema", "name":"chat_summary",
+                    "schema":{"type":"object", "properties":{"summary":{"type":"string"}},
+                              "required":["summary"], "additionalProperties":False}}}
+            response = await asyncio.wait_for(model_response(
+                bot, model=bot.model, store=False, max_output_tokens=1500, **options,
+                instructions=load_prompt("chat_memory"),
+                input=json.dumps({"previous": previous, "conversation": earlier}, ensure_ascii=False)), timeout=25)
+            check_response(response)
+            summary = response.output_text.strip()
+            if structured:
+                data = json.loads(summary)
+                summary = data.get("summary") if isinstance(data, dict) else None
+            if not isinstance(summary, str) or not summary.strip():
+                raise ModelFailure("format")
+            bot.sessions.summarize(archive, previous, earlier, summary.strip())
+        except (OpenAIError, TimeoutError, ModelFailure, ValueError, OSError, sqlite3.Error) as exc:
+            # The answer is already delivered. Never mark it as a failed reply.
+            log.warning("Chat summary skipped: %s", type(exc).__name__)
+
     async def reply_dm(self, msg):
         bot = self.bot
         text = msg.content.strip()
@@ -413,20 +458,21 @@ class ChatCog(commands.Cog):
             return
         key = f"dm:{msg.channel.id}:{msg.author.id}"
         try:
-            async with self.locks[key], msg.channel.typing():
-                turns = bot.sessions.read(key)
-                failures = bot.sessions.recent_failures(key, msg.id)
-                response = await asyncio.wait_for(model_response(
-                    bot, model=bot.model, store=False, max_output_tokens=1100,
-                    instructions="\n".join([load_prompt("dm"), load_note(bot.note), *failures]),
-                    input=[*turns, *attachment_inputs(await shared_pages(text)),
-                           await user_turn(msg, text, getattr(bot, "provider", "openai"))]), timeout=90)
-                check_response(response)
-                answer = response.output_text.strip()
-                if not answer:
-                    raise ModelFailure("empty")
-                await self.deliver(msg, answer, False)
-                bot.sessions.append(key, turns, text, answer)
+            async with self.locks[key]:
+                async with msg.channel.typing():
+                    turns = bot.sessions.read(key)
+                    failures = bot.sessions.recent_failures(key, msg.id)
+                    response = await asyncio.wait_for(model_response(
+                        bot, model=bot.model, store=False, max_output_tokens=1100,
+                        instructions="\n".join([load_prompt("dm"), load_note(bot.note), *failures]),
+                        input=[*self.chat_memory(key), *turns, *attachment_inputs(await shared_pages(text)),
+                               await user_turn(msg, text, getattr(bot, "provider", "openai"))]), timeout=90)
+                    check_response(response)
+                    answer = response.output_text.strip()
+                    if not answer:
+                        raise ModelFailure("empty")
+                    await self.deliver(msg, answer, False)
+                await self.remember(key, turns, text, answer)
         except ValueError as e:
             await self.report_failure(msg, "dm", ModelFailure("invalid_input"))
             await self.send_text(msg, str(e))
@@ -555,27 +601,29 @@ class ChatCog(commands.Cog):
                 await self.report_failure(msg, "answer", ModelFailure("local_limit"))
                 await self.send_text(msg, "利用上限または連投制限です。少し待つかBot所有者に確認してください。")
                 return
-            async with self.locks[msg.channel.id], msg.channel.typing():
-                turns = bot.sessions.read(msg.channel.id)
-                prompt = f"現在のBot表示名: {name}\n依頼者: {msg.author.display_name}\n対象: #{source.name}\n質問: {question}"
-                if exact:
-                    answer = await previous(source, msg, re.search("自分|私|僕|俺|送信した|送った", question))
-                else:
-                    flags = bot.application.flags
-                    directory = server.directory(msg.guild.id, (c for c in msg.guild.text_channels
-                        if (c.id in server.write or c.id in server.read) and readable(c, msg) and shareable(c, msg)))
-                    history = History(source, msg, flags.gateway_message_content or flags.gateway_message_content_limited,
-                                      directory)
-                    live_prompt = ("直近の会話（参考資料）:\n" + "\n".join(context) + "\n" + prompt
-                                   if context else prompt)
-                    answer = await asyncio.wait_for(generate(bot, turns, live_prompt, history), timeout=90)
-                    source = history.source
-                if not readable(source, msg) or not shareable(source, msg):
-                    raise PermissionError("参照先の閲覧権限が変更されました。")
-                if not exact:
-                    answer = await self.forward_quote(msg, answer, history)
-                await self.deliver(msg, answer, exact)
-                bot.sessions.append(msg.channel.id, turns, prompt, answer)
+            async with self.locks[msg.channel.id]:
+                async with msg.channel.typing():
+                    turns = bot.sessions.read(msg.channel.id)
+                    prompt = f"現在のBot表示名: {name}\n依頼者: {msg.author.display_name}\n対象: #{source.name}\n質問: {question}"
+                    if exact:
+                        answer = await previous(source, msg, re.search("自分|私|僕|俺|送信した|送った", question))
+                    else:
+                        flags = bot.application.flags
+                        directory = server.directory(msg.guild.id, (c for c in msg.guild.text_channels
+                            if (c.id in server.write or c.id in server.read) and readable(c, msg) and shareable(c, msg)))
+                        history = History(source, msg, flags.gateway_message_content or flags.gateway_message_content_limited,
+                                          directory)
+                        live_prompt = ("直近の会話（参考資料）:\n" + "\n".join(context) + "\n" + prompt
+                                       if context else prompt)
+                        answer = await asyncio.wait_for(generate(bot, turns, live_prompt, history,
+                            memory=self.chat_memory(msg.channel.id)), timeout=90)
+                        source = history.source
+                    if not readable(source, msg) or not shareable(source, msg):
+                        raise PermissionError("参照先の閲覧権限が変更されました。")
+                    if not exact:
+                        answer = await self.forward_quote(msg, answer, history)
+                    await self.deliver(msg, answer, exact)
+                await self.remember(msg.channel.id, turns, prompt, answer, exact=exact)
         except (ValueError, PermissionError) as e:
             await self.report_failure(msg, "answer", e)
             await self.send_text(msg, str(e))

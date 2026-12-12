@@ -5,7 +5,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $files = @('Atelier.cmd','atelier_gui.pyw','bot.py','atelier/__init__.py','atelier/core.py','atelier/history.py','atelier/sessions.py','atelier/shared_files.py',
     'cogs/__init__.py','cogs/chat.py','atelier/creative.py','atelier/servers.py','atelier/webpage.py','atelier/key_status.py','atelier/providers.py','atelier/reactions.py','atelier/version.py','atelier/windows_icon.py','atelier/windows_instance.py','assets/atelier.ico','tray.py',
     'atelier/vision.py','atelier/xpost.py','atelier/shared_urls.py','atelier/failures.py','atelier/updater.py','prompts/server.md','prompts/ambient.md','prompts/workshop.md','prompts/dm.md','prompts/legacy.md',
-    'atelier/websites.py','atelier/website_tab.py',
+    'atelier/websites.py','atelier/website_tab.py','prompts/chat_memory.md',
     '.env.example','share.example.md','file_access.example.json','requirements.txt','README.md','install-startup.ps1')
 $build = Join-Path $root 'build'
 $templateFiles = @('Atelier-template/README.md',

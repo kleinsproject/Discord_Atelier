@@ -127,6 +127,70 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                          dict(reference="original", mention_author=False))
         self.source.send.assert_awaited_with("あ")
 
+    async def test_extended_chat_summary_and_restart(self):
+        self.bot.chat_memory = True
+        api = self.bot.ai.responses.create
+        api.return_value = NS(output_text="打合せは月曜", output=[])
+        for i in range(18):
+            await self.cog.remember(2, self.bot.sessions.read(2), f"質問{i}", f"回答{i}")
+        api.assert_awaited_once()
+        self.assertFalse(api.await_args.kwargs["store"])
+        materials = json.loads(api.await_args.kwargs["input"])
+        self.assertEqual(len(materials["conversation"]), 24)
+        self.assertEqual(materials["conversation"][-1]["content"], "回答11")
+        self.bot.sessions = Sessions(self.path / "state.db")
+        self.assertEqual(self.bot.sessions.archive(2), ("打合せは月曜", []))
+        self.assertEqual(len(self.bot.sessions.read(2)), 12)
+        self.assertEqual(self.cog.chat_memory(4), [])
+        self.assertEqual(self.cog.chat_memory("dm:2:3"), [])
+        api.return_value = NS(output_text="週明けだね", output=[])
+        await self.cog.on_message(self.msg)
+        context = api.await_args.kwargs["input"]
+        self.assertIn("打合せは月曜", str(context))
+        self.assertIn("質問12", str(context))
+        self.assertNotIn("質問11", str(context))
+        self.bot.chat_memory = False
+        self.assertEqual(self.cog.chat_memory(2), [])
+        await self.cog.remember(2, self.bot.sessions.read(2), "質問", "回答")
+        self.assertEqual(self.bot.sessions.archive(2), ("", []))
+
+    async def test_summary_failure_keeps_delivered_turns(self):
+        self.bot.chat_memory = True
+        self.bot.ai.responses.create.side_effect = TimeoutError()
+        for i in range(18):
+            await self.cog.remember(2, self.bot.sessions.read(2), str(i), "応答")
+        self.assertEqual(len(self.cog.chat_memory(2)), 24)
+        self.assertEqual(self.bot.sessions.read(2)[-2]["content"], "17")
+        self.msg.add_reaction.assert_not_awaited()
+
+    async def test_extended_dm_context(self):
+        self.bot.chat_memory = True
+        for key in ("dm:81:3", "dm:82:9", 2):
+            for i in range(7):
+                await self.cog.remember(key, self.bot.sessions.read(key), f"昔の質問{key}/{i}", "応答")
+        channel = MagicMock(spec=discord.DMChannel)
+        channel.id = 81
+        msg = NS(guild=None, webhook_id=None, author=NS(id=3, bot=False), channel=channel,
+                 id=81, content="今の質問", reply=AsyncMock(), add_reaction=AsyncMock())
+        self.bot.ai.responses.create.return_value = NS(output_text="返信")
+        await self.cog.on_message(msg)
+        inputs = self.bot.ai.responses.create.await_args.kwargs["input"]
+        self.assertEqual(inputs[0]["content"], "昔の質問dm:81:3/0")
+        self.assertNotIn("昔の質問dm:82", str(inputs))
+        self.assertNotIn("昔の質問2/", str(inputs))
+
+    async def test_chat_archive_per_service(self):
+        self.bot.chat_memory = True
+        self.bot.provider = "gemini"
+        self.bot.ai.answer = AsyncMock(return_value=NS(output_text='{"summary":"前回のメモ"}'))
+        for i in range(18):
+            await self.cog.remember(2, self.bot.sessions.read(2), str(i), "応答")
+        self.bot.ai.answer.assert_awaited_once()
+        self.assertIn("前回のメモ", str(self.cog.chat_memory(2)))
+        for provider in ("openai", "local", "anthropic"):
+            self.bot.provider = provider
+            self.assertEqual(self.cog.chat_memory(2), [])
+
     async def test_concurrent_dm_contexts(self):
         self.bot.allowed_users = None
         self.bot.sessions.append(2, [], "サーバー専用", "内部情報")

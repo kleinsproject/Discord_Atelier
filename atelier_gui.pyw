@@ -17,7 +17,7 @@ from atelier.core import ids
 from atelier.servers import Server, channel_rows, discord_id, dump_servers, load_servers
 from atelier.key_status import key_notice
 from atelier.failures import Failure, WARNING
-from atelier.providers import PROVIDERS, settings
+from atelier.providers import PROVIDERS, memory_settings, settings
 from atelier.shared_files import SharedFiles
 from atelier.website_tab import WebsiteTab
 from atelier.version import RELEASES, check_release, installed_version, running_version, zip_version
@@ -86,31 +86,36 @@ class Settings:
         tabs = ttk.Notebook(shell)
         tabs.pack(fill="both", expand=True)
         env = ttk.Frame(tabs, padding=12)
-        persona = ttk.Frame(tabs, padding=12)
+        ai = ttk.Frame(tabs, padding=12)
         files = ttk.Frame(tabs, padding=12)
-        for page, title in ((env, "接続・利用設定"), (persona, "人格"), (files, "共有フォルダー")):
+        for page, title in ((env, "基本設定"), (ai, "AI設定"), (files, "共有フォルダー")):
             tabs.add(page, text=title)
         values = dotenv_values(ROOT / ".env.example", interpolate=False)
         saved = dotenv_values(ROOT / ".env", interpolate=False)
         values.update(saved)
         self.fields = {}
         env.columnconfigure(1, weight=1)
-        for row, (key, label) in enumerate(FIELDS.items()):
-            ttk.Label(env, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
+        ai.columnconfigure(1, weight=1)
+        for key, label in FIELDS.items():
+            if key.startswith("WORKSHOP_"):
+                continue
+            page = ai if key.endswith("_LIMIT") else env
+            row = page.grid_size()[1]
+            ttk.Label(page, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
             var = tk.StringVar(value=values.get(key) or "")
             self.fields[key] = var
-            ttk.Entry(env, textvariable=var, show="*" if key == "DISCORD_TOKEN" else "").grid(
+            ttk.Entry(page, textvariable=var, show="*" if key == "DISCORD_TOKEN" else "").grid(
                 row=row, column=1, sticky="ew")
-        row = len(FIELDS)
-        ttk.Label(env, text="回答サービス").grid(row=row, column=0, sticky="w")
-        selector = ttk.Combobox(env, values=[p.label for p in PROVIDERS.values()], state="readonly")
+        row = ai.grid_size()[1]
+        ttk.Label(ai, text="回答サービス").grid(row=row, column=0, sticky="w")
+        selector = ttk.Combobox(ai, values=[p.label for p in PROVIDERS.values()], state="readonly")
         selector.grid(row=row, column=1, sticky="ew")
         provider = values.get("AI_PROVIDER", "openai")
         selector.current(list(PROVIDERS).index(provider) if provider in PROVIDERS else 0)
         self.fields["AI_PROVIDER"] = tk.StringVar()
         panels = {}
         for ident, service in PROVIDERS.items():
-            panel = panels[ident] = ttk.Frame(env)
+            panel = panels[ident] = ttk.Frame(ai)
             panel.columnconfigure(1, weight=1)
             entries = [(ident.upper() + "_MODEL", "モデル ID"), (ident.upper() + "_API_KEY",
                        "API キー（任意）" if not service.usage else "API キー")]
@@ -121,6 +126,25 @@ class Settings:
                 ttk.Label(panel, text=label).grid(row=index, column=0, sticky="w", padx=(0, 8))
                 ttk.Entry(panel, textvariable=var, show="*" if key.endswith("_KEY") else "").grid(
                     row=index, column=1, sticky="ew", pady=3)
+            info = ttk.LabelFrame(panel, text="記憶", padding=10)
+            info.grid(row=len(entries), column=0, columnspan=2, sticky="ew", pady=12)
+            for key, enabled in memory_settings(values, ident).items():
+                if key.endswith("_WORKSHOP_MEMORY"):
+                    continue
+                var = self.fields[key] = tk.StringVar(value="1" if enabled else "0")
+                if key.endswith("_CHAT_MEMORY"):
+                    label = "チャットで以前の話を引き継ぐ（チャンネル・DMごと）"
+                    hint = "直近6往復より前の会話も保存し、長くなったら要約します。"
+                else:
+                    label = "自主創作で活動中のやり取りを引き継ぐ"
+                    hint = ("OpenAIで履歴を圧縮し、次回に創作の経緯を残します。" if ident == "openai"
+                            else "直近のやり取りと途中のメモを使い、次回に創作の経緯を残します。")
+                ttk.Checkbutton(info, text=label, variable=var, onvalue="1", offvalue="0").pack(anchor="w")
+                ttk.Label(info, text=hint, wraplength=545).pack(anchor="w", padx=18, pady=(0, 4))
+            help_text = ("履歴の入力や要約で利用料が増えることがあります。" if service.usage
+                         else "モデルによっては長い会話で処理が遅くなります。")
+            help_text += "変更はBotの再起動後に反映されます。"
+            ttk.Label(info, text=help_text, wraplength=545).pack(anchor="w", pady=4)
 
         def select_provider(event=None):
             ident = list(PROVIDERS)[selector.current()]
@@ -134,7 +158,7 @@ class Settings:
         selector.bind("<<ComboboxSelected>>", select_provider)
         select_provider()
         servers = ttk.Frame(tabs, padding=12)
-        tabs.insert(1, servers, text="サーバー・DM")
+        tabs.insert(2, servers, text="サーバー・DM")
         legacy = saved.get("DISCORD_GUILD_ID", "")
         self.servers = load_servers(saved)
         self.server_list = tk.Listbox(servers, exportselection=False)
@@ -146,8 +170,15 @@ class Settings:
             ttk.Button(toolbar, text=label, command=lambda a=action: self.edit_server(a)).pack(side="left", padx=2)
         self.dm = tk.BooleanVar(value=values.get("DISCORD_DM_ENABLED", "1") == "1")
         ttk.Checkbutton(servers, text="個人チャットに返信する（利用者IDの設定を適用）", variable=self.dm).pack(anchor="w")
-        self.personality = tk.Text(persona, wrap="word", height=12, width=50, undo=True)
-        self.personality.pack(fill="both", expand=True)
+        persona = ttk.LabelFrame(env, text="人格", padding=6)
+        persona_row = env.grid_size()[1]
+        env.rowconfigure(persona_row, weight=1)
+        persona.grid(row=persona_row, column=0, columnspan=2, sticky="nsew", pady=(10, 0))
+        self.personality = tk.Text(persona, wrap="word", height=10, width=50, undo=True)
+        scroll = ttk.Scrollbar(persona, command=self.personality.yview)
+        scroll.pack(side="right", fill="y")
+        self.personality.configure(yscrollcommand=scroll.set)
+        self.personality.pack(side="left", fill="both", expand=True)
         note = ROOT / "share.md"
         self.personality.insert("1.0", (note if note.exists() else ROOT / "share.example.md").read_text(encoding="utf-8-sig"))
         config = ROOT / "file_access.json"
@@ -170,7 +201,7 @@ class Settings:
                                 ("登録を外す", self.remove_folder)):
             ttk.Button(toolbar, text=label, command=callback).pack(side="left", padx=2)
         self.websites = WebsiteTab(tabs, ROOT, self.servers)
-        tabs.insert(2, self.websites, text="Webアクセス")
+        tabs.insert(3, self.websites, text="Webアクセス")
         foot = ttk.Frame(shell)
         help_page = ttk.Frame(tabs, padding=12)
         tabs.add(help_page, text="ヘルプ")
