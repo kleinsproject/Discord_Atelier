@@ -20,6 +20,7 @@ from atelier.failures import Failure, WARNING, classify
 from atelier.key_status import key_failure, save_status
 from atelier.webpage import expand_url, read_page
 from atelier.websites import site_directory
+from atelier.workshop_thread import ChatWorkshopThread, WorkshopThread, local_workshop_format
 from atelier.shared_urls import shared_pages, attachment_inputs, message_urls
 from atelier.vision import DEFAULT_QUESTION, first_image, user_turn
 
@@ -62,10 +63,11 @@ def check_response(result):
         raise ModelFailure("refusal")
 
 
-async def model_response(bot, **kwargs):
-    now = datetime.now().astimezone()
-    weekday = "月火水木金土日"[now.weekday()]
-    kwargs["instructions"] += f"\nBotのPCの現在日時: {now:%Y-%m-%d}（{weekday}）{now:%H:%M:%S %z}"
+async def model_response(bot, *, time_in_input=False, **kwargs):
+    if not time_in_input:
+        now = datetime.now().astimezone()
+        weekday = "月火水木金土日"[now.weekday()]
+        kwargs["instructions"] += f"\nBotのPCの現在日時: {now:%Y-%m-%d}（{weekday}）{now:%H:%M:%S %z}"
     try:
         provider = getattr(bot, "provider", "openai")
         create = bot.ai.responses.create if provider == "openai" else bot.ai.answer
@@ -255,7 +257,7 @@ class ChatCog(commands.Cog):
 
     @tasks.loop(minutes=30)
     async def idle_note(self):
-        if self.blocked or not self.bot.is_ready() or monotonic() - self.last_activity < 900:
+        if not self.bot.workshop_limit or self.blocked or not self.bot.is_ready() or monotonic() - self.last_activity < 900:
             return
         today = datetime.now(timezone.utc).date()
         day = today.isoformat()
@@ -265,22 +267,70 @@ class ChatCog(commands.Cog):
             return
         gid, files, folder = workshops[today.toordinal() % len(workshops)]
         try:
-            if not self.bot.sessions.claim_sandbox_day(day):
+            budget = self.bot.sessions.workshop_remaining(day, self.bot.workshop_limit)
+            if not budget or not self.bot.sessions.claim_sandbox_day(day):
                 return
             guild = self.bot.get_guild(gid)
             server = self.bot.servers[gid]
             channels = {str(c.id): c for c in guild.text_channels
                         if (c.id in server.read or c.id in server.write) and public_channel(c)
-                        } if guild and self.bot.intents.message_content else {}
+                        } if self.bot.workshop_history and guild and self.bot.intents.message_content else {}
+
+            provider = getattr(self.bot, "provider", "openai")
+            thread = None
+            if self.bot.workshop_memory:
+                thread = WorkshopThread() if provider == "openai" else ChatWorkshopThread(provider)
+            calls_left = budget
 
             async def compose(materials):
-                response = await model_response(self.bot, model=self.bot.model, store=False, max_output_tokens=2000,
-                    instructions=load_note(self.bot.note) + "\n" + load_prompt("workshop"),
-                    input=json.dumps({"response_format": "JSON", **materials}, ensure_ascii=False),
-                    text={"format": {"type": "json_object"}})
+                nonlocal thread, calls_left
+                instructions = load_note(self.bot.note) + "\n" + load_prompt("workshop")
+                while True:
+                    while monotonic() - self.last_activity < 900:
+                        if datetime.now(timezone.utc).date() != today or self.blocked:
+                            return None
+                        await asyncio.sleep(15)
+                    if datetime.now(timezone.utc).date() != today or self.blocked:
+                        return None
+                    if any(not public_channel(c) for c in channels.values()):
+                        return None
+                    if not self.bot.sessions.take_workshop_call(day, self.bot.workshop_limit):
+                        return None
+                    payload = {"response_format": "JSON", **materials}
+                    if "remaining" in payload:
+                        payload["remaining"] = calls_left
+                        if calls_left == 1:
+                            payload["allowed_actions"] = ["write", "next", "skip"]
+                    calls_left -= 1
+                    options = thread.request(payload) if thread else dict(input=json.dumps(payload, ensure_ascii=False))
+                    extra = "\n" + load_prompt("workshop_memory") if thread else ""
+                    output_format = {"format": {"type": "json_object"}}
+                    if isinstance(thread, ChatWorkshopThread):
+                        extra += "\n" + load_prompt("workshop_progress")
+                        if provider in ("local", "lmstudio"):
+                            output_format = local_workshop_format(payload)
+                    try:
+                        response = await model_response(self.bot, model=self.bot.model, store=False, max_output_tokens=4096,
+                            instructions=instructions + extra, time_in_input=bool(thread), **options,
+                            text=output_format)
+                        break
+                    except OpenAIError as error:
+                        if not thread or getattr(error, "status_code", None) not in (400, 422):
+                            raise
+                        log.warning("Workshop session rejected, reverting to recent results for this visit")
+                        thread = None
                 if response.status == "completed":
-                    return json.loads(response.output_text)
-            await revisit(files, folder, gid, channels, self.bot.sessions, compose, server=server)
+                    result = json.loads(response.output_text)
+                    if ("allowed_actions" in payload and isinstance(result, dict)
+                            and result.get("action") not in payload["allowed_actions"]):
+                        return None
+                    if thread and isinstance(result, dict):
+                        thread.accept(options["input"], response, result.get("action") if "turn" in payload else None)
+                    return result
+                log.warning("Workshop response incomplete turn=%s", materials.get("turn", "idea"))
+            await revisit(files, folder, gid, channels, self.bot.sessions, compose, server=server, budget=budget,
+                          allow_files=self.bot.workshop_files, allow_web=self.bot.workshop_web,
+                          web_limit=self.bot.workshop_web_limit, continuity=bool(thread), provider=provider)
         except OpenAIError as exc:
             # The workshop requests model output before making any document changes.
             retry = self.bot.sessions.allow_workshop_retry(day)

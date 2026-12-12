@@ -38,8 +38,19 @@ class PixolBot(commands.Bot):
         users = os.getenv("DISCORD_USER_IDS", "").strip()
         self.allowed_users = ids(users) if users else None
         self.alias = os.getenv("BOT_NAME", "").strip()
-        self.chat_memory = memory_settings(os.environ, self.provider)[self.provider.upper() + "_CHAT_MEMORY"]
         self.ambient_limit = int(os.getenv("AMBIENT_DAILY_LIMIT", "80"))
+        self.workshop_limit = int(os.getenv("WORKSHOP_DAILY_LIMIT", "50"))
+        memory = memory_settings(os.environ, self.provider)
+        self.workshop_memory = memory[self.provider.upper() + "_WORKSHOP_MEMORY"]
+        self.chat_memory = memory[self.provider.upper() + "_CHAT_MEMORY"]
+        self.workshop_web_limit = int(os.getenv("WORKSHOP_WEB_LIMIT", "10"))
+        if not 0 <= self.workshop_web_limit <= 1000:
+            raise ValueError("WORKSHOP_WEB_LIMIT は0〜1000")
+        self.workshop_files = os.getenv("WORKSHOP_FILES", "0") == "1"
+        self.workshop_history = os.getenv("WORKSHOP_HISTORY", "1") == "1"
+        self.workshop_web = os.getenv("WORKSHOP_WEB", "0") == "1"
+        if not 0 <= self.workshop_limit <= 1000:
+            raise ValueError("WORKSHOP_DAILY_LIMIT は0〜1000")
         if not 0 <= self.ambient_limit <= 1000:
             raise ValueError("AMBIENT_DAILY_LIMIT は0〜1000")
         daily = int(os.getenv("DAILY_CALL_LIMIT", "40"))

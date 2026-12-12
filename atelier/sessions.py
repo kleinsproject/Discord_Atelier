@@ -16,9 +16,24 @@ class Sessions:
             db.execute("CREATE TABLE IF NOT EXISTS recent_failures "
                        "(message INTEGER PRIMARY KEY, channel TEXT NOT NULL, created REAL NOT NULL, note TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS sandbox_days (day TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE IF NOT EXISTS workshop_calls (day TEXT PRIMARY KEY, used INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS workshop_pages (day TEXT PRIMARY KEY, used INTEGER NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS sandbox_retries (day TEXT PRIMARY KEY)")
             db.execute("CREATE TABLE IF NOT EXISTS workshop_state (scope TEXT PRIMARY KEY, state TEXT NOT NULL)")
             db.commit()
+
+    def workshop_remaining(self, day, limit, *, web=False):
+        table = "workshop_pages" if web else "workshop_calls"
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(f"SELECT used FROM {table} WHERE day=?", (day,)).fetchone()
+            return max(0, limit - (row[0] if row else 0))
+
+    def take_workshop_call(self, day, limit, *, web=False):
+        table = "workshop_pages" if web else "workshop_calls"
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(f"INSERT OR IGNORE INTO {table} VALUES (?, 0)", (day,))
+            return bool(db.execute(f"UPDATE {table} SET used=used+1 WHERE day=? AND used<?",
+                                   (day, limit)).rowcount)
 
     def claim_sandbox_day(self, day):
         with closing(sqlite3.connect(self.path)) as db:

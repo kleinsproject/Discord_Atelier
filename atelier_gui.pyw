@@ -31,6 +31,8 @@ FIELDS = {
     "DISCORD_USER_IDS": "利用者 ID（空欄で全員）", "BOT_NAME": "呼び名（任意）",
     "DAILY_CALL_LIMIT": "1日の回答上限",
     "AMBIENT_DAILY_LIMIT": "1日の返信判定上限",
+    "WORKSHOP_DAILY_LIMIT": "1日の自主活動上限（往復）",
+    "WORKSHOP_WEB_LIMIT": "1日のWeb閲覧上限（ページ）",
 }
 
 
@@ -53,7 +55,8 @@ def validate(values, personality, rules):
         raise ValueError("サーバーを登録するか、個人チャットを有効にしてください。")
     if values["DISCORD_USER_IDS"]:
         ids(values["DISCORD_USER_IDS"])
-    for key, low, high in (("DAILY_CALL_LIMIT", 1, 1000), ("AMBIENT_DAILY_LIMIT", 0, 1000)):
+    for key, low, high in (("DAILY_CALL_LIMIT", 1, 1000), ("AMBIENT_DAILY_LIMIT", 0, 1000),
+                           ("WORKSHOP_DAILY_LIMIT", 0, 1000), ("WORKSHOP_WEB_LIMIT", 0, 1000)):
         if not values[key].isdecimal() or not low <= int(values[key]) <= high:
             raise ValueError(f"{FIELDS[key]}は {low}〜{high} の整数で指定してください。")
     if len(personality.encode()) > 12000:
@@ -129,8 +132,6 @@ class Settings:
             info = ttk.LabelFrame(panel, text="記憶", padding=10)
             info.grid(row=len(entries), column=0, columnspan=2, sticky="ew", pady=12)
             for key, enabled in memory_settings(values, ident).items():
-                if key.endswith("_WORKSHOP_MEMORY"):
-                    continue
                 var = self.fields[key] = tk.StringVar(value="1" if enabled else "0")
                 if key.endswith("_CHAT_MEMORY"):
                     label = "チャットで以前の話を引き継ぐ（チャンネル・DMごと）"
@@ -203,6 +204,33 @@ class Settings:
         self.websites = WebsiteTab(tabs, ROOT, self.servers)
         tabs.insert(3, self.websites, text="Webアクセス")
         foot = ttk.Frame(shell)
+        workshop = ttk.Frame(tabs, padding=12)
+        tabs.add(workshop, text="自主創作")
+        ttk.Label(workshop, wraplength=585, text=(
+            "会話が15分途切れると、Botは1日1回、作品を書いたり続きを考えたりします。")).pack(anchor="w")
+        ttk.Label(workshop, wraplength=585, text=(
+            "「共有フォルダー」で「Botが自主的に編集」を選び、README.md に作業場の使い方を書きます。")).pack(anchor="w", pady=8)
+        limit = ttk.Frame(workshop)
+        limit.pack(anchor="w", pady=(4, 2))
+        for i, (key, default) in enumerate((("WORKSHOP_DAILY_LIMIT", "50"), ("WORKSHOP_WEB_LIMIT", "10"))):
+            self.fields[key] = tk.StringVar(value=values.get(key, default))
+            ttk.Label(limit, text=FIELDS[key]).grid(row=i, column=0, sticky="w")
+            ttk.Spinbox(limit, from_=0, to=1000, width=6, textvariable=self.fields[key]).grid(
+                row=i, column=1, padx=8, pady=2)
+            ttk.Label(limit, text="0で停止、最大1,000").grid(row=i, column=2)
+        ttk.Label(workshop, wraplength=585, text=(
+            "Web閲覧も自主活動の往復に含みます。全作業場で共通、毎朝9時（日本時間）にリセット。")).pack(anchor="w")
+        permissions = ttk.LabelFrame(workshop, text="自主創作で許可する行動", padding=8)
+        permissions.pack(fill="x", pady=10)
+        for key, default, label in (
+            ("WORKSHOP_FILES", "0", "同じサーバーのほかの共有資料を読む"),
+            ("WORKSHOP_HISTORY", "1", "登録済みの公開チャンネルの会話を読む"),
+            ("WORKSHOP_WEB", "0", "登録したサイトを読む"),
+        ):
+            var = self.fields[key] = tk.StringVar(value="1" if values.get(key, default) == "1" else "0")
+            ttk.Checkbutton(permissions, text=label, variable=var, onvalue="1", offvalue="0").pack(anchor="w", pady=2)
+        ttk.Label(workshop, wraplength=585, text=(
+            "読んだ内容は回答サービスに送られます。変更は再起動後の自主創作にのみ反映されます。")).pack(anchor="w")
         help_page = ttk.Frame(tabs, padding=12)
         tabs.add(help_page, text="ヘルプ")
         ttk.Label(help_page, text="エラーリアクション").pack(anchor="w")
@@ -404,7 +432,7 @@ class Settings:
                 (staged / "file_access.json").write_text(json.dumps(self.rules, ensure_ascii=False, indent=2), encoding="utf8")
                 for filename in ("share.md", "file_access.json", ".env"):
                     os.replace(staged / filename, ROOT / filename)
-            self.status.config(text="設定を保存しました。接続・フォルダーの変更は再起動で反映します。")
+            self.status.config(text="設定を保存しました。接続・フォルダー・自主創作の変更は再起動で反映します。")
             self.saved_form = self.form_state()
             self.websites.configure_servers(self.servers)
             preview_provider(int(self.window.wm_frame(), 16))

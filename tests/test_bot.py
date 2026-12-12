@@ -385,11 +385,13 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         write = AsyncMock(side_effect=[
             {"action": "read", "files": [seed], "channel": "2", "topic": "時計"},
             {"action": "search", "channel": "2", "topic": "時計", "files": [seed]},
-            {"action": "write", "mode": "create", "path": "雑記/朝.md", "text": "目覚めた時計"}])
-        await revisit(files, "作業場", 1, {"2": self.source}, self.bot.sessions, write)
+            {"action": "write", "mode": "create", "path": "雑記/朝.md", "text": "目覚めた時計",
+             "reflection": "止まった時間も誰かを待てる", "next": "誰が起こした？"}])
+        await revisit(files, "作業場", 1, {"2": self.source}, self.bot.sessions, write, budget=3)
         self.assertEqual(write.await_count, 3)
         self.assertEqual(write.await_args_list[2].args[0]["allowed_actions"], ["write", "next", "skip"])
         first = write.await_args_list[0].args[0]
+        self.assertEqual(first["conversation"]["messages"][0]["text"], "りんご")
         self.assertIn("雑記/呼称.md", first["README"])
         self.assertNotIn("製品/進捗.md", first["files"])
         self.assertIn("眠った時計", str(write.await_args_list[1].args[0]["results"]))
@@ -398,22 +400,96 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((root / "雑記/朝.md").read_text(encoding="utf8"), "目覚めた時計")
         self.assertEqual((root / seed).read_text(encoding="utf8"), "眠った時計")
         bookmark = AsyncMock(return_value={"action": "next", "content": "もっと前の時計の話"})
-        await revisit(files, "作業場", 1, {}, self.bot.sessions, bookmark)
+        await revisit(files, "作業場", 1, {}, self.bot.sessions, bookmark, budget=3)
         bookmark.assert_awaited_once()
+        resumed = bookmark.await_args.args[0]
+        self.assertNotIn("conversation", resumed)
+        self.assertEqual(resumed["last_excerpt"], "目覚めた時計")
+        self.assertEqual(resumed["previous"]["next"], "誰が起こした？")
+        self.assertEqual(resumed["previous"]["reflections"], ["止まった時間も誰かを待てる"])
         follow = AsyncMock(side_effect=[{"action":"search", "channel":"2", "topic":"時計"},
                                         {"action":"skip"}])
-        await revisit(files, "作業場", 1, {"2": self.source}, self.bot.sessions, follow)
+        await revisit(files, "作業場", 1, {"2": self.source}, self.bot.sessions, follow, budget=3)
         self.assertEqual(follow.await_args_list[0].args[0]["previous"]["next"], "もっと前の時計の話")
+        self.assertNotIn("conversation", follow.await_args_list[0].args[0])
         self.assertEqual(self.source.history.call_args.kwargs["before"].id, 96)
         create = AsyncMock(return_value={"action": "write", "mode": "create", "path": "雑記/夜.md", "text": "夜"})
-        await revisit(files, "作業場", 1, {}, self.bot.sessions, create)
+        await revisit(files, "作業場", 1, {}, self.bot.sessions, create, budget=3)
         self.assertNotIn("next", create.await_args.args[0]["previous"])
         self.assertEqual((root / "雑記/夜.md").read_text(encoding="utf8"), "夜")
         reject = AsyncMock(side_effect=[{"action":"read","files":[seed]},
                                         {"action":"write","mode":"append","path":"雑記/呼称.md",
                                          "text":"未読資料への追記"}])
-        await revisit(files, "作業場", 1, {}, self.bot.sessions, reject)
+        await revisit(files, "作業場", 1, {}, self.bot.sessions, reject, budget=3)
         self.assertEqual((root/"雑記/呼称.md").read_text(encoding="utf8"), "# 呼称")
+
+    async def test_workshop_permissions(self):
+        root = self.path / "shared_files"
+        (root / "外").mkdir()
+        (root / "外/本.md").write_text("海辺の時計", encoding="utf8")
+        (root / "README.md").write_text("サイトは一覧.md", encoding="utf8")
+        url = "https://example.org/{title}"
+        (root / "一覧.md").write_text("https://other.example/", encoding="utf8")
+        WebsiteBook(self.path, 1).save(None, "時刻", url)
+        files = SharedFiles(self.path, rules={
+            "机": dict(path="shared_files", read=True, edit=True, sandbox=True),
+            "資料": dict(path="shared_files/外", read=True, edit=True)})
+        async def run(*actions, **options):
+            model = AsyncMock(side_effect=[*actions, {"action":"skip"}])
+            await revisit(files, "机", 1, {}, self.bot.sessions, model, budget=5, **options)
+            return [call.args[0] for call in model.await_args_list]
+
+        read = {"action":"read", "files":["一覧.md"]}
+        web = {"action":"web", "url":url, "values":{"title":"time"}}
+        ref = {"action":"reference", "path":"資料/本.md"}
+        with patch("atelier.creative.read_page") as fetch, patch.object(files, "read_lines") as lines:
+            for action in (web, ref, {"action":"search"}):
+                calls = await run(read, action)
+                self.assertEqual(len(calls), 2)
+                self.assertNotIn("references", calls[-1])
+                self.assertNotIn("websites", calls[-1])
+                self.assertFalse({"search", "web", "reference"} & set(calls[-1]["allowed_actions"]))
+            lines.assert_not_called()
+            fetch.assert_not_called()
+        calls = await run({"action":"reference", "folder":"資料", "query":"時計"}, ref,
+                          {"action":"reference", "path":"机/README.md"}, allow_files=True)
+        results = calls[-1]["results"]
+        self.assertIn("本.md", str(results[0]))
+        self.assertEqual(results[1]["reference"]["text"], "海辺の時計")
+        self.assertIn("error", results[2]["reference"])
+        link = "https://example.org/article"
+        with patch("atelier.creative.read_page", return_value={"text":"記事", "links":{link:"続き"}}) as fetch:
+            calls = await run(read, web, {"action":"web", "url":link}, allow_web=True, web_limit=2)
+            self.assertEqual([str(c.args[0]) for c in fetch.await_args_list], ["https://example.org/time", link])
+            self.assertNotIn("web", calls[-1]["allowed_actions"])
+            self.assertNotIn("reference", calls[1]["allowed_actions"])
+            fetch.reset_mock()
+            await run(read, {"action":"web", "url":"https://other.example/"}, allow_web=True)
+            fetch.assert_not_called()
+
+    async def test_workshop_daily_pages(self):
+        files = SharedFiles(self.path, rules={"机": dict(path="shared_files", read=True, edit=True, sandbox=True)})
+        (self.path / "shared_files/README.md").write_text("自由に創作", encoding="utf8")
+        url = "https://example.org/"
+        WebsiteBook(self.path, 1).save(None, "掲示板", url)
+        links = {url + str(i): f"話題{i}" for i in range(10)}
+        actions = [{"action":"web", "url":target} for target in [url, *links]]
+        model = AsyncMock(side_effect=actions)
+        with patch("atelier.creative.read_page", side_effect=[
+                {"links":links}, *[{"text":str(i)} for i in range(9)]]) as fetch:
+            await revisit(files, "机", 1, {}, self.bot.sessions, model, allow_web=True)
+            self.assertEqual(fetch.await_count, 10)
+            turns = [c.args[0] for c in model.await_args_list]
+            self.assertEqual(turns[0]["remaining"], 50)
+            self.assertEqual(turns[0]["web_remaining"], 10)
+            self.assertEqual(turns[4]["first_links"], links)
+            self.assertNotIn("web", turns[-1]["allowed_actions"])
+            for limit in (10, 0):
+                retry = AsyncMock(return_value={"action":"skip"})
+                await revisit(files, "机", 1, {}, Sessions(self.bot.sessions.path), retry,
+                              allow_web=True, web_limit=limit)
+                self.assertNotIn("web", retry.await_args.args[0]["allowed_actions"])
+            self.assertEqual(self.bot.sessions.workshop_remaining("tomorrow", 10, web=True), 10)
 
     async def test_glossary_from_readme(self):
         root = self.path / "shared_files"
@@ -437,6 +513,11 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.files_by_guild[1].read(name).splitlines(), ["リノ：架空の案内人", "ミナ：架空の整備士"])
 
     async def test_idle_activity_uses_readme_and_excludes_private_history(self):
+        self.bot.workshop_limit = 3
+        self.bot.workshop_memory = False
+        self.bot.workshop_web_limit = 10
+        self.bot.workshop_history = True
+        self.bot.workshop_files = self.bot.workshop_web = False
         files = SharedFiles(self.path, rules={"机": dict(path="shared_files", read=True, edit=True, sandbox=True)})
         root = self.path / "shared_files"
         (root / "README.md").write_text("呼び名は名鑑.txtへ", encoding="utf8")
@@ -468,6 +549,37 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("名鑑", first["README"])
         self.assertEqual(files.read("机/名鑑.txt").splitlines(), ["旧友", "Aの話題はりんご。"])
         self.other.history.assert_not_called()
+        self.bot.workshop_history = False
+        self.source.history.reset_mock()
+        self.bot.sessions = Sessions(self.path / "no-history.sqlite3")
+        self.bot.ai.responses.create.side_effect = [
+            NS(status="completed", output_text=json.dumps({"action":"search", "channel":"2"}))]
+        await self.cog.idle_note()
+        inputs = json.loads(self.bot.ai.responses.create.await_args.kwargs["input"])
+        self.assertNotIn("conversation", inputs)
+        self.assertNotIn("search", inputs["allowed_actions"])
+        self.assertEqual(inputs["server"]["channels"], {})
+        self.source.history.assert_not_called()
+
+    async def test_workshop_budget_and_draft(self):
+        sessions = self.bot.sessions
+        self.assertFalse(sessions.take_workshop_call("day", 0))
+        self.assertTrue(sessions.take_workshop_call("day", 1))
+        self.assertFalse(Sessions(sessions.path).take_workshop_call("day", 1))
+        self.assertEqual(sessions.workshop_remaining("tomorrow", 4), 4)
+        files = SharedFiles(self.path, rules={"机": dict(path="shared_files", read=True, edit=True, sandbox=True)})
+        (self.path / "shared_files/README.md").write_text("自由帳", encoding="utf8")
+        self.source.guild = self.msg.guild
+        self.source.overwrites = {}
+        compose = AsyncMock(side_effect=[{"idea":"果物で遊ぶ"}, {"action":"draft","text":"初稿"},
+                                         {"action":"draft","text":"改稿"}, {"action":"next","content":"試遊する"}])
+        await revisit(files, "机", 1, {"2":self.source}, sessions, compose, budget=4)
+        calls = compose.await_args_list
+        self.assertNotIn("files", calls[0].args[0])
+        self.assertEqual(calls[1].args[0]["idea"], "果物で遊ぶ")
+        self.assertEqual(calls[-1].args[0]["draft"], "改稿")
+        self.assertEqual(calls[-1].args[0]["remaining"], 1)
+        self.assertNotIn("draft", calls[-1].args[0]["allowed_actions"])
 
     def test_named_url_template(self):
         from atelier.webpage import expand_url
